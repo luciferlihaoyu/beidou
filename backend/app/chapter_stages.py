@@ -37,6 +37,7 @@ from .routers.ai_factory import (
     _update_state_files,
 )
 from .chapter_split import _maybe_split_chapter
+from .chapter_budget import budget_for_words
 from .anti_llm import detect
 from .deps import count_words
 from .utils import chapter_display_title, strip_html
@@ -75,8 +76,9 @@ _STAGE_SPECS: dict[str, str] = {
     ),
 }
 
-#: 单段生成预算上限（与 off 路整章生成同款：FIX-9 的 16000，推理耗尽由 _chat_text 内部翻倍）
-_STAGE_MAX_TOKENS = 16000
+#: 规划/编排/审校/修订这些「非正文」段的额度。它们产出远少于整章，但推理量不一定小，
+#: 所以同样走 A3 的预算函数（含推理预留、不写死数字）。
+_STAGE_MAX_TOKENS = budget_for_words(2000)
 
 
 async def _stage_chat(llm, system: str, prompt: str, *, max_tokens: int, usage_sink: dict) -> str:
@@ -200,7 +202,11 @@ async def run_staged_chapter(p, novel, job, chapter, num: int, db) -> dict:
             # 原先是调用成功之后才 append，于是**断流那一段真花掉的 prompt token 永远不进账**
             # （天演复审新发现 1，真库实锤：应记 200/20，只记了 100/10）。
             sinks.append(sink)
-            text = (await _stage_chat(chapter_llm, system, prompt, max_tokens=_STAGE_MAX_TOKENS, usage_sink=sink)).strip()
+            # A3：「写作」段要吐整章正文，额度按目标字数现算；其余段用通用段额度。
+            stage_budget = (
+                budget_for_words(getattr(p, "target_chapter_words", None)) if stage == "写作" else _STAGE_MAX_TOKENS
+            )
+            text = (await _stage_chat(chapter_llm, system, prompt, max_tokens=stage_budget, usage_sink=sink)).strip()
 
             if stage == "写作":
                 # 初稿完整性检查（与 off 路同形状的 failed 战报；已落盘段保留供续跑）

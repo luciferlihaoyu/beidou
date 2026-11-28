@@ -18,6 +18,7 @@ from .anti_llm import ANTI_LLM_RULES, detect, deflavor_rewrite_prompt
 from .db import SessionLocal
 from .models import AiChapterJob, AiProject, Chapter, Novel, Volume, utcnow
 from .chapter_split import _maybe_split_chapter, split_long_chapter  # noqa: F401  re-export
+from .chapter_budget import budget_for_words
 from .routers.ai_factory import (
     _SYSTEM,
     _assemble_context,
@@ -173,7 +174,9 @@ async def _generate_chapter(p: AiProject, novel: Novel, job: AiChapterJob, chapt
     # 会被推理吃光 → content=0 → 报「模型返回空内容（流式）」。
     # usage_sink：拿到精确用量就不再靠粗估（粗估只作精确值的兜底，二者不叠加）。
     gen_usage: dict = {}
-    text = await _chat_text(chapter_llm, system, context, max_tokens=16000, usage_sink=gen_usage)
+    # A3：额度按目标字数现算（含推理预留、夹在官方建议线与可配上限之间），不再写死 16000。
+    chapter_budget = budget_for_words(p.target_chapter_words)
+    text = await _chat_text(chapter_llm, system, context, max_tokens=chapter_budget, usage_sink=gen_usage)
     text = text.strip()
     if len(text) < 100:
         job.status = "failed"
@@ -212,7 +215,7 @@ async def _generate_chapter(p: AiProject, novel: Novel, job: AiChapterJob, chapt
                     summary_llm,
                     _SYSTEM,
                     deflavor_rewrite_prompt(text, report),
-                    max_tokens=16000,
+                    max_tokens=chapter_budget,
                     usage_sink=rewrite_usage,
                 )
             ).strip()

@@ -247,8 +247,12 @@ def test_chat_text_usage_fallback_retries_when_gateway_omits_finish_reason(monke
     assert [request["max_tokens"] for request in requests] == [4000, 8000]
 
 
-def test_chat_text_caps_retry_at_24000_and_logs_both_rounds(monkeypatch, caplog):
-    """16000 仍不够时第二轮必须到 24000；日志展示两轮实测而非让用户猜。"""
+def test_chat_text_caps_retry_at_configurable_ceiling_and_logs_both_rounds(monkeypatch, caplog):
+    """A3 起翻倍重试的硬顶是 Settings.chapter_budget_ceiling（默认 64000），不再是写死的 24000。
+
+    为什么改：24000 低于 OpenAI 官方「推理 + 输出至少 25000」的建议线，对会思考的模型
+    结构上就不够（线上 502 即此成因）。断言仍是"精确数字"，只是数字跟着新口径走。
+    """
     requests = install_stub(
         monkeypatch,
         [
@@ -265,16 +269,16 @@ def test_chat_text_caps_retry_at_24000_and_logs_both_rounds(monkeypatch, caplog)
     text = asyncio.run(factory_mod._chat_text(make_config(), "sys", "写", max_tokens=16000))
 
     assert text == "完整正文"
-    assert [request["max_tokens"] for request in requests] == [16000, 24000]
+    assert [request["max_tokens"] for request in requests] == [16000, 32000]
     assert "推理配置" in caplog.text and "MiniMax-M3.1-Flash" in caplog.text
-    assert "重试预算=24000" in caplog.text
+    assert "重试预算=32000" in caplog.text
     assert "第一轮 content=0/reasoning=100 字" in caplog.text
     assert "第二轮 content=4/reasoning=2 字" in caplog.text
     assert "重试轮 usage 已另行入账" in caplog.text
 
 
 def test_chat_text_failed_retry_reports_measured_reasoning_and_actual_budget(monkeypatch, caplog):
-    """24000 仍只回推理：错误文案与 warning 都要带两轮实测。"""
+    """第二轮（A3 起为 32000）仍只回推理：错误文案与 warning 都要带两轮实测。"""
     requests = install_stub(
         monkeypatch,
         [
@@ -292,12 +296,12 @@ def test_chat_text_failed_retry_reports_measured_reasoning_and_actual_budget(mon
     detail = str(exc_info.value.detail)
     assert exc_info.value.status_code == 502
     assert "模型返回空内容（流式）" in detail
-    assert "本次模型思考约 17000 字仍未输出正文（预算 24000 tokens 已耗尽）" in detail
+    assert "本次模型思考约 17000 字仍未输出正文（预算 32000 tokens 已耗尽）" in detail
     assert classify_failure(detail).code == "empty_output"
     assert sink == {"prompt": 11, "completion": 40000}
     assert "重试仍失败" in caplog.text
     assert "推理配置" in caplog.text and "MiniMax-M3.1-Flash" in caplog.text
-    assert "第一轮预算=16000" in caplog.text and "第二轮预算=24000" in caplog.text
+    assert "第一轮预算=16000" in caplog.text and "第二轮预算=32000" in caplog.text
     assert "第一轮 content=0/reasoning=100 字" in caplog.text
     assert "第二轮 content=0/reasoning=17000 字" in caplog.text
 
@@ -558,8 +562,11 @@ def test_ui_stream_failed_retry_logs_both_rounds(monkeypatch, caplog):
     assert "第二轮 content=0/reasoning=900 字" in caplog.text
 
 
-def test_quick_action_polish_asks_for_24000_budget(monkeypatch):
-    """整章润色必须显式要 24000 预算（输入允许 15000 字、要求返回全文，不能被截断）。"""
+def test_quick_action_polish_asks_for_budget_derived_from_words(monkeypatch):
+    """整章润色要给足额度（输入允许 15000 字、要求返回全文）；A3 起按 2000 字目标现算。
+
+    数字从写死的 24000 变成 25000，是"按官方建议线给下限"的直接结果，不是放宽断言。
+    """
     captured: dict = {}
 
     async def fake_stream_openai(config, messages, **kwargs):
@@ -587,7 +594,7 @@ def test_quick_action_polish_asks_for_24000_budget(monkeypatch):
     payload = ai_mod.QuickActionIn(novel_id=11, chapter_id=21)
     asyncio.run(ai_mod.quick_action("polish", payload, SimpleNamespace(id=1), _DB()))
 
-    assert captured.get("max_tokens") == 24000, "润色必须给足预算，否则长文会被静默截断"
+    assert captured.get("max_tokens") == 25000, "润色必须给足预算（含推理预留），否则长文会被静默截断"
 
 
 def test_quick_action_non_polish_has_no_budget(monkeypatch):
@@ -619,8 +626,9 @@ def test_quick_action_non_polish_has_no_budget(monkeypatch):
     assert captured.get("max_tokens") is None, "非润色动作不该被套上任何上限"
 
 
-def test_nightly_chapter_budget_sequence_is_16000_then_24000(monkeypatch):
-    """夜跑章节入口：首轮 16000、推理耗尽后翻倍到 24000（16000 实测仍不够）。"""
+def test_nightly_chapter_budget_sequence_follows_words_then_doubles(monkeypatch):
+    """夜跑章节入口：A3 起首轮额度由目标字数推算（未设目标 → 官方建议线 25000），
+    推理耗尽后翻倍到 50000（未撞 64000 上限）。"""
     requests = install_stub(
         monkeypatch,
         [
@@ -638,12 +646,12 @@ def test_nightly_chapter_budget_sequence_is_16000_then_24000(monkeypatch):
     result = asyncio.run(nightly_mod._generate_chapter(p, novel, job, chapter, 1, db))
 
     # 前两轮 = 章节生成的预算序列；第 3 次是定稿摘要（max_tokens=400），不参与断言。
-    assert [request["max_tokens"] for request in requests][:2] == [16000, 24000]
+    assert [request["max_tokens"] for request in requests][:2] == [25000, 50000]
     assert result.get("ok") is True
 
 
-def test_ui_chapter_entry_budget_sequence_is_16000_then_24000(monkeypatch):
-    """UI 章节生成入口：首轮 16000、推理耗尽后翻倍到 24000。"""
+def test_ui_chapter_entry_budget_sequence_follows_words_then_doubles(monkeypatch):
+    """UI 章节生成入口：首轮由目标字数推算（未设目标 → 25000），翻倍到 50000。"""
     requests = install_stub(
         monkeypatch,
         [
@@ -664,7 +672,7 @@ def test_ui_chapter_entry_budget_sequence_is_16000_then_24000(monkeypatch):
 
     asyncio.run(run())
 
-    assert [request["max_tokens"] for request in requests] == [16000, 24000]
+    assert [request["max_tokens"] for request in requests] == [25000, 50000]
 
 
 # ── A2（2026-11-27 线上实证）：只翻倍预算治不好「推理吃光」 ──────────────────
@@ -744,3 +752,21 @@ def test_ui_stream_second_round_asks_for_minimal_reasoning_effort(monkeypatch):
     assert requests[1].get("reasoning_effort") == "minimal", "重试轮必须压低思考"
     assert [request["max_tokens"] for request in requests] == [8000, 16000]
     assert [event["content"] for event in events if "content" in event] == ["夜", "深"]
+
+
+def test_retry_doubling_is_capped_by_configurable_ceiling(monkeypatch):
+    """A3：翻倍不能无限放大——撞 Settings.chapter_budget_ceiling 就停。"""
+    from app.config import settings as live_settings
+
+    monkeypatch.setattr(live_settings, "chapter_budget_ceiling", 40000)
+    requests = install_stub(
+        monkeypatch,
+        [
+            sse_body(delta_chunk({"reasoning_content": "想" * 100}, "length"), usage_chunk(5, 40000)),
+            sse_body(delta_chunk({"content": "正文"}, "stop"), usage_chunk(6, 30)),
+        ],
+    )
+
+    asyncio.run(factory_mod._chat_text(make_config(), "sys", "写", max_tokens=30000))
+
+    assert [request["max_tokens"] for request in requests] == [30000, 40000], "30000*2=60000 必须被上限压回 40000"

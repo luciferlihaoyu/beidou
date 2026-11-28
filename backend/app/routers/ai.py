@@ -15,6 +15,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import llm_timeouts
+from ..chapter_budget import budget_for_words
+from ..config import settings
 from ..db import get_db
 from ..deps import get_ai_config, get_current_user, get_owned_novel
 from ..models import AIConfig, Chapter, ChatMessage, Novel, User
@@ -317,7 +319,9 @@ async def _stream_openai(
         # FIX-9B：首轮预算被 reasoning 吃光时整请求重试一次；两轮共用这一条 SSE，
         # 第二轮只透传 content，绝不重发 connected/done，前端无须感知预算切换。
         for budget_round in range(2 if max_tokens else 1):
-            request_max_tokens = max_tokens if budget_round == 0 else min(max_tokens * 2, 24000)
+            request_max_tokens = (
+                max_tokens if budget_round == 0 else min(max_tokens * 2, settings.chapter_budget_ceiling)
+            )
             payload = {
                 "model": cfg.model,
                 "messages": msgs,
@@ -403,7 +407,7 @@ async def _stream_openai(
                         cfg.name,
                         cfg.model,
                         reasoning_chars,
-                        min(max_tokens * 2, 24000),
+                        min(max_tokens * 2, settings.chapter_budget_ceiling),
                     )
                     continue
                 # 上游 200 但零增量：以前这里只发 done，前端「无错也无字」。报出
@@ -833,4 +837,5 @@ async def quick_action(
     ]
     # 整章润色要返回**全文**（输入允许 15000 字）：给足预算，绝不能被默认上限静默截断。
     # 其余动作（续写/大纲建议/审查）沿用旧行为：不传预算 = 不限长。
-    return await _stream_openai(config, messages, max_tokens=24000 if action == "polish" else None)
+    # A3：润色整章按 2000 字目标给额度（含推理预留），不再写死 24000。
+    return await _stream_openai(config, messages, max_tokens=budget_for_words(2000) if action == "polish" else None)

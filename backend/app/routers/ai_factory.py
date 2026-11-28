@@ -30,6 +30,8 @@ from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..chapter_budget import budget_for_words
+from ..config import settings
 from .. import llm_timeouts
 from .. import schemas  # t4：产物契约校验 + 快照合并（纯校验层，无 HTTP）
 from .. import skillwire
@@ -164,7 +166,11 @@ async def _chat_text(
     async with httpx.AsyncClient(timeout=llm_timeouts.openai_timeout(llm_timeouts.json_seconds())) as client:
         first_round_measurements: dict | None = None
         for budget_round in range(2):
-            request_max_tokens = max_tokens if budget_round == 0 else min(max_tokens * 2, 24000)
+            # A3：翻倍重试的硬顶从写死的 24000 改为可配上限（Settings.chapter_budget_ceiling）。
+            # 24000 低于 OpenAI 官方「推理+输出至少 25000」的建议线，是本轮 502 的结构性成因。
+            request_max_tokens = (
+                max_tokens if budget_round == 0 else min(max_tokens * 2, settings.chapter_budget_ceiling)
+            )
             retry_for_reasoning = False
             for attempt in range(2):
                 send_stream_options = attempt == 0
@@ -249,7 +255,7 @@ async def _chat_text(
                                 "reasoning": reasoning_chars,
                                 "budget": request_max_tokens,
                             }
-                            retry_budget = min(max_tokens * 2, 24000)
+                            retry_budget = min(max_tokens * 2, settings.chapter_budget_ceiling)
                             logger.info(
                                 "_chat_text 推理耗尽，配置「%s」模型 %s：第一轮 content=0/reasoning=%s 字，"
                                 "重试预算=%s tokens",
@@ -2335,9 +2341,12 @@ async def generate_chapter(
         except Exception:  # noqa: BLE001  善后写库失败不能把 SSE 也带崩
             logger.exception("逐章生成善后写库失败（job=%s）", job_pk)
 
-    # FIX-9：章节生成显式给预算 16000（首轮）→ 推理耗尽时翻倍到 24000。
-    # 不传预算 = 不限长，那会让思维链模型把预算吃光后正文 0 字（根因实测 16000 仍不够）。
-    resp = await _stream_openai(None, None, prepare=_prepare, on_error=_on_error, max_tokens=16000)
+    # A3：额度按本章目标字数现算（含推理预留，夹在官方建议线与可配上限之间）。
+    # 不传预算 = 不限长，思维链模型会把预算吃光后正文 0 字；写死 16000 又对推理模型不够
+    # （线上 502 的成因，见 docs §19）。
+    resp = await _stream_openai(
+        None, None, prepare=_prepare, on_error=_on_error, max_tokens=budget_for_words(chapter_target_words)
+    )
     # 包一层登记：生成期间登记、客户端一断开就注销，避免自动解锁误伤正在生成的章节。
     # 必须**先把原迭代器取出来**再换包：把 resp 直接传进去时，包装器过去是在迭代
     # 那一刻才惰性读 inner.body_iterator，而那时它已被换成包装器自己 → 迭代自己 →
@@ -2683,8 +2692,11 @@ async def _topup_stream(iterator, job_id: int, target_words: int, config_box: li
             {"role": "user", "content": _continuation_prompt(written, target_words, have)},
         ]
         # _stream_openai 返回 StreamingResponse，取其 body_iterator（与 generate_chapter 同姿势）
-        # FIX-9：补足轮同样要预算（思维链模型会把预算吃光 → 正文 0 字 → 补足失败）。
-        cont_stream = (await _stream_openai(config, messages, max_tokens=16000)).body_iterator
+        # A3：补足轮的额度按"还差多少字"现算（不再写死 16000）。
+        deficit_words = max(1, target_words - have)
+        cont_stream = (
+            await _stream_openai(config, messages, max_tokens=budget_for_words(deficit_words))
+        ).body_iterator
         got_any = False
         aborted = False
         try:

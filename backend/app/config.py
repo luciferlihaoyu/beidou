@@ -63,6 +63,12 @@ class Settings(BaseSettings):
     # 部署环境："production"/"prod" 时强制强凭据、拒绝弱默认（对齐天宫 local-auth-router 的加固）。
     beidou_env: str = "development"
 
+    # 章节生成的 token 额度上限（A3）：max_tokens 是天花板不是目标，真花钱取决于实际生成量。
+    # 只在「模型失控长时间思考」时兜底，故给得比过去写死的 24000 宽（默认 64000）。
+    chapter_budget_ceiling: int = 64000
+    # 推理预留（A3）：正文 token 之外再给模型留多少思考额度。OpenAI 官方建议推理+输出 ≥25000。
+    chapter_reasoning_reserve: int = 20000
+
     # 弱凭据放行开关（默认关闭）：接受 1/true/yes/on（大小写不敏感），其它值
     # （含空串）一律视为"未启用"。故意用 str 而非 bool 接收——否则写到 compose 里
     # 的 `ALLOW_WEAK_CREDS: ${ALLOW_WEAK_CREDS:-}`（透传可选变量的标准写法）会传进
