@@ -226,11 +226,14 @@ async def _stream_openai(
                         async with client.stream("POST", url, json=request_payload, headers=headers) as resp:
                             if resp.status_code != 200:
                                 body = (await resp.aread()).decode(errors="ignore")[:300]
-                                if 400 <= resp.status_code < 500 and "stream_options" in request_payload:
+                                if 400 <= resp.status_code < 500 and (
+                                    "stream_options" in request_payload or "reasoning_effort" in request_payload
+                                ):
                                     # 与 _chat_text 同口径：老网关不认 include_usage 时去掉字段重发，
                                     # 这只是协议兼容回退，不是 FIX-9 的预算翻倍，max_tokens 保持不变。
                                     request_payload = dict(request_payload)
-                                    request_payload.pop("stream_options")
+                                    request_payload.pop("stream_options", None)
+                                    request_payload.pop("reasoning_effort", None)
                                     continue
                                 await queue.put(("fatal", f"AI 接口返回 {resp.status_code}: {body}"))
                                 return
@@ -324,6 +327,10 @@ async def _stream_openai(
             if request_max_tokens is not None:
                 # 只有显式给了预算才发这个字段（None = 旧行为，不限长）。
                 payload["max_tokens"] = request_max_tokens
+            if budget_round == 1:
+                # A2：与 _chat_text 同口径——首轮预算被推理吃光后，重试轮同时压低思考。
+                # 网关不认此字段时由 pump 的 4xx 分支去掉它重发，不会因此硬失败。
+                payload["reasoning_effort"] = "minimal"
             round_parts: list[str] = []
             reasoning_parts: list[str] = []
             finish_reason: str | None = None

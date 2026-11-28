@@ -665,3 +665,82 @@ def test_ui_chapter_entry_budget_sequence_is_16000_then_24000(monkeypatch):
     asyncio.run(run())
 
     assert [request["max_tokens"] for request in requests] == [16000, 24000]
+
+
+# ── A2（2026-11-27 线上实证）：只翻倍预算治不好「推理吃光」 ──────────────────
+# 实测（天枢 / MiniMax-M3.1-Flash，真实章节提示词）：一次 80641 字思考把 24000 预算吃光、
+# 正文一个字没出来。而同一提示词加 `reasoning_effort: "minimal"` 后，思考 3262 → 95 字、
+# 正文 415 → 607 字、耗时 11.7s → 5.7s。所以**重试那一轮必须同时压低思考**，不是只加钱。
+
+def test_chat_text_second_round_asks_for_minimal_reasoning_effort(monkeypatch):
+    """第一轮预算被推理吃光 → 第二轮不仅翻倍，还要带 reasoning_effort=minimal。"""
+    requests = install_stub(
+        monkeypatch,
+        [
+            sse_body(
+                delta_chunk({"reasoning_content": "想" * 120}, "length"),
+                usage_chunk(11, 8000),
+            ),
+            sse_body(
+                delta_chunk({"content": "正文"}, "stop"),
+                usage_chunk(13, 25),
+            ),
+        ],
+    )
+
+    text = asyncio.run(factory_mod._chat_text(make_config(), "sys", "写一章", max_tokens=8000))
+
+    assert text == "正文"
+    assert len(requests) == 2
+    assert "reasoning_effort" not in requests[0], "第一轮必须保持原样（正常情况不该降智）"
+    assert requests[1]["reasoning_effort"] == "minimal", "第二轮必须压低思考，否则预算照样被吃光"
+    assert [r["max_tokens"] for r in requests] == [8000, 16000], "翻倍预算仍然保留"
+
+
+def test_chat_text_drops_reasoning_effort_if_gateway_rejects_it(monkeypatch):
+    """网关不认 reasoning_effort（4xx）时：去掉该字段再发一次，不能因此把重试变成硬失败。"""
+    requests = install_stub(
+        monkeypatch,
+        [
+            sse_body(delta_chunk({"reasoning_content": "想" * 120}, "length"), usage_chunk(11, 8000)),
+            (422, {"content-type": "application/json"}, b'{"error":"unknown field reasoning_effort"}'),
+            sse_body(delta_chunk({"content": "正文"}, "stop"), usage_chunk(13, 25)),
+        ],
+    )
+
+    text = asyncio.run(factory_mod._chat_text(make_config(), "sys", "写一章", max_tokens=8000))
+
+    assert text == "正文"
+    assert len(requests) == 3, "第二轮 4xx 后必须降级重发一次"
+    assert requests[1]["reasoning_effort"] == "minimal"
+    assert "reasoning_effort" not in requests[2], "降级重发不得再带被拒的字段"
+    assert requests[2]["max_tokens"] == 16000, "降级只去字段，不改预算"
+
+
+def test_ui_stream_second_round_asks_for_minimal_reasoning_effort(monkeypatch):
+    """交互流式路径同口径：重试那一轮也要压低思考（否则预算照样被推理吃光）。"""
+    requests = install_stub(
+        monkeypatch,
+        [
+            sse_body(delta_chunk({"reasoning_content": "想" * 60}, "length"), usage_chunk(5, 8000)),
+            sse_body(
+                delta_chunk({"content": "夜"}),
+                delta_chunk({"content": "深"}, "stop"),
+                usage_chunk(6, 20),
+            ),
+        ],
+    )
+
+    async def run():
+        response = await ai_mod._stream_openai(
+            make_config(), [{"role": "user", "content": "写一章"}], max_tokens=8000
+        )
+        return [chunk async for chunk in response.body_iterator]
+
+    events = collect_events(asyncio.run(run()))
+
+    assert len(requests) == 2
+    assert "reasoning_effort" not in requests[0], "首轮保持原样"
+    assert requests[1].get("reasoning_effort") == "minimal", "重试轮必须压低思考"
+    assert [request["max_tokens"] for request in requests] == [8000, 16000]
+    assert [event["content"] for event in events if "content" in event] == ["夜", "深"]

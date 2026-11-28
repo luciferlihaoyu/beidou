@@ -181,6 +181,13 @@ async def _chat_text(
                 if send_stream_options:
                     # 精确 usage 随流尾帧回来；不认该字段的网关会回 4xx，下面据此回退。
                     payload["stream_options"] = {"include_usage": True}
+                if budget_round == 1 and attempt == 0:
+                    # A2（2026-11-27 线上实证）：只把预算翻倍治不好「推理吃光」。
+                    # 真实章节任务一次思考 80641 字，24000 预算照样被吃光、正文 0 字；
+                    # 同一提示词加这个字段后思考 3262 → 95 字、正文 415 → 607 字、快一倍。
+                    # 只在这一轮（首轮已实测被推理吃光）才降，正常生成不受影响。
+                    # 网关不认此字段回 4xx 时，走下面 attempt 循环的降级重发（去掉它再试）。
+                    payload["reasoning_effort"] = "minimal"
                 async with client.stream("POST", url, json=payload, headers=headers) as resp:
                     if resp.status_code != 200:
                         body = (await resp.aread()).decode(errors="ignore")[:200]
