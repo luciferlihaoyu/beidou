@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timezone
 
 from .models import User, utcnow
@@ -37,15 +38,19 @@ from .routers.ai_factory import (
     _update_state_files,
 )
 from .chapter_split import _maybe_split_chapter
-from .chapter_budget import budget_for_words
+from .chapter_beats import BEAT_SPEC, beat_prompt, beat_quotas, parse_beats
+from .chapter_budget import budget_for_segment, budget_for_words
 from .anti_llm import detect
 from .deps import count_words
 from .utils import chapter_display_title, strip_html
 
+logger = logging.getLogger(__name__)
+
 #: 档位 → 模型段序列。「结算」固定在其后作为本地收尾段，不在此表。
 MODE_STAGES: dict[str, tuple[str, ...]] = {
     "standard": ("写作", "审校", "修订"),
-    "deep": ("规划", "编排", "写作", "审校", "修订"),
+    # A4：「细纲」把编排结果拆成 3–6 个剧情节拍，「写作」随之改为逐拍生成（仅当有字数目标）。
+    "deep": ("规划", "编排", "细纲", "写作", "审校", "修订"),
 }
 
 #: 结算段名（非模型段）：定稿 + 摘要 + 状态文件 + 关系同步 + 成本账本
@@ -62,6 +67,7 @@ _STAGE_SPECS: dict[str, str] = {
         "【段：编排】你是场景编排师。基于给定的本章剧情规划，把它编排成有序场景序列："
         "每个场景一行，注明地点、出场人物、情节推进作用与场景衔接。只输出场景序列，不要写正文。"
     ),
+    "细纲": BEAT_SPEC,
     "写作": (
         "【段：写作】你是网文写手。基于给定的素材写出本章完整正文："
         "段落短小、对话生动、章末留钩子。只输出正文，不要章节标题、不要任何解释。"
@@ -142,6 +148,9 @@ async def run_staged_chapter(p, novel, job, chapter, num: int, db) -> dict:
     stages = MODE_STAGES.get(mode)
     if stages is None:
         raise ValueError(f"未知章节流水线档位：{mode!r}（支持 {'/'.join(MODE_STAGES)}）")
+    # A4：细纲拆拍要按目标字数分摊配额。没设字数目标 → 无配额可摊，退回整章生成（与旧行为一致）。
+    if "细纲" in stages and not (getattr(p, "target_chapter_words", None) or 0):
+        stages = tuple(s for s in stages if s != "细纲")
 
     user = await db.get(User, p.user_id)
     chapter_llm = await _pick_config(user, db, p.chapter_llm)
@@ -171,9 +180,20 @@ async def run_staged_chapter(p, novel, job, chapter, num: int, db) -> dict:
         system += f"\n【当前阶段焦点】{p.current_focus[:300]}"
 
     prev_text: str | None = None
+    beat_plan: list[dict] = []
+    quotas: list[int] = []
     sinks: list[dict] = []
     booked: list = [0]  # 已入账水位（增量记账）
     target_words = p.target_chapter_words or 0
+
+    # A4 断点续跑：细纲段已落盘时整段跳过，拍计划必须从落盘补解析——否则「写作」会退化成
+    # 一次整章调用，用户看到的是「续跑之后风格突变」（本轮实测抓到的真 bug）。
+    if target_words > 0 and state.get("细纲"):
+        try:
+            beat_plan = parse_beats(state["细纲"]["text"])
+            quotas = beat_quotas(beat_plan, target_words)
+        except ValueError as exc:
+            logger.warning("落盘细纲无法解析，本次回退整章生成（job=%s）：%s", getattr(job, "id", "?"), exc)
 
     try:
         for stage in stages:
@@ -206,7 +226,47 @@ async def run_staged_chapter(p, novel, job, chapter, num: int, db) -> dict:
             stage_budget = (
                 budget_for_words(getattr(p, "target_chapter_words", None)) if stage == "写作" else _STAGE_MAX_TOKENS
             )
-            text = (await _stage_chat(chapter_llm, system, prompt, max_tokens=stage_budget, usage_sink=sink)).strip()
+            if stage == "写作" and beat_plan:
+                # A4：逐拍生成——每拍一次调用、一份自己的额度、一个自己的落盘点（断点粒度到拍）。
+                # 拍间只带上一拍的尾巴（beat_prompt 内部裁到 PREV_TAIL_CHARS），绝不重传全文。
+                beat_budget = budget_for_segment(target_words, len(beat_plan))
+                direction = state.get("编排", {}).get("text") or state.get("规划", {}).get("text") or ""
+                parts: list[str] = []
+                for beat, quota in zip(beat_plan, quotas):
+                    beat_key = f"写作#{beat['index']}"
+                    if state.get(beat_key):  # 断点续跑：已写过的拍直接复用
+                        parts.append(state[beat_key]["text"])
+                        continue
+                    beat_sink: dict = {}
+                    sinks.append(beat_sink)  # 先挂账后调用（与上面同一条铁律）
+                    beat_text = (
+                        await _stage_chat(
+                            chapter_llm,
+                            system,
+                            beat_prompt(
+                                beat,
+                                total=len(beat_plan),
+                                words=quota,
+                                prev_tail=parts[-1] if parts else "",
+                                direction=direction,
+                            ),
+                            max_tokens=beat_budget,
+                            usage_sink=beat_sink,
+                        )
+                    ).strip()
+                    if not beat_text:
+                        # 某拍彻底空产出：整章判失败并留痕（已有拍已落盘，重跑从断点续）
+                        raise RuntimeError(f"第 {beat['index']} 拍未产出内容（{quota} 字配额）")
+                    state[beat_key] = {"text": beat_text, "at": utcnow().isoformat()}
+                    _save_state(job, state)
+                    _book_sinks(p, sinks, booked)
+                    await db.commit()
+                    parts.append(beat_text)
+                text = "\n\n".join(parts)
+            else:
+                text = (
+                    await _stage_chat(chapter_llm, system, prompt, max_tokens=stage_budget, usage_sink=sink)
+                ).strip()
 
             if stage == "写作":
                 # 初稿完整性检查（与 off 路同形状的 failed 战报；已落盘段保留供续跑）
@@ -229,6 +289,13 @@ async def run_staged_chapter(p, novel, job, chapter, num: int, db) -> dict:
 
             # 一段完成，立刻落盘（中断安全点）
             state[stage] = {"text": text, "at": utcnow().isoformat()}
+            if stage == "细纲":
+                try:
+                    beat_plan = parse_beats(text)
+                    quotas = beat_quotas(beat_plan, target_words)
+                except ValueError as exc:  # 细纲格式不对 → 回退整章生成，不因此判整章失败
+                    logger.warning("细纲解析失败，回退整章生成（job=%s）：%s", getattr(job, "id", "?"), exc)
+                    beat_plan, quotas = [], []
             prev_text = text
             _save_state(job, state)
             _book_sinks(p, sinks, booked)  # 与下面这次 commit 配对：段产出与其成本同批落盘

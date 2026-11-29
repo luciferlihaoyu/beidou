@@ -33,7 +33,7 @@ from app.models import AiChapterJob, AiProject, User
 
 # ---------------------------------------------------------------- 替身世界
 
-def make_world(pipeline="off"):
+def make_world(pipeline="off", target_words=None):
     """与探针同形状的最小世界：p/novel/chapter/job/db 全是替身，零真库。"""
     p = SimpleNamespace(
         id=1,
@@ -41,7 +41,7 @@ def make_world(pipeline="off"):
         chapter_pipeline=pipeline,
         author_intent=EXPECT.FAKE_AUTHOR_INTENT,
         current_focus=EXPECT.FAKE_CURRENT_FOCUS,
-        target_chapter_words=None,
+        target_chapter_words=target_words,
         book_spec_json='{"genre": "仙侠"}',
         style_notes="",
         global_summary="",
@@ -142,6 +142,9 @@ class SettlementSpies:
         self.sync_texts: list[str] = []
         self.split_texts: list[str] = []
         self.summary_prompts: list[str] = []
+        # A4 起有字数目标就会走字数补足轮，这条替身要能记录被调用（原先签名不对、
+        # 只因 target=None 恒不触发才没暴露——本轮 A4 用例当场踩到 TypeError）。
+        self.min_words_calls: list[int] = []
 
     def install(self, monkeypatch):
         async def fake_state_files(p, chapter, t, llm, db, include_particle=True):
@@ -169,7 +172,13 @@ class SettlementSpies:
         monkeypatch.setattr(cs, "_sync_relations_from_chapter", fake_sync)
         monkeypatch.setattr(cs, "_maybe_split_chapter", fake_split)
         monkeypatch.setattr(cs, "_chat_text", fake_chat_text)
-        monkeypatch.setattr(cs, "_ensure_min_words", fake_chat_text)  # target=None 不会触发
+
+        async def fake_min_words(llm, system, text, target_words, max_tokens=16000, usage_sink=None):
+            """字数补足替身：原样返回并记录目标字数（签名与真 _ensure_min_words 一致）。"""
+            self.min_words_calls.append(target_words)
+            return text
+
+        monkeypatch.setattr(cs, "_ensure_min_words", fake_min_words)
         monkeypatch.setattr(search_fts, "sync_chapter", fake_sync_chapter)
 
 
@@ -753,3 +762,88 @@ def test_every_booking_is_paired_with_a_commit(monkeypatch):
     for i, e in enumerate(events):
         if e == "book":
             assert "commit" in events[i + 1 :], f"第 {i} 处记账后面没有 commit 落地：{events}"
+
+
+# ── A4：细纲逐拍（deep + 有字数目标时才生效）─────────────────────────────
+S_BEATS = (
+    '```json\n[{"序号":1,"场景":"石桌对峙","地点":"山崖石桌","人物":"林昭、沈青梧",'
+    '"冲突":"逼问刻痕","情绪":"压抑","钩子":"她说出你爹当年也这么问","字数":500},'
+    '{"序号":2,"场景":"下山","地点":"山道","人物":"林昭","冲突":"决定不再追问","情绪":"冷",'
+    '"钩子":"身后追来一句叮嘱","字数":500},'
+    '{"序号":3,"场景":"林间","地点":"林子","人物":"林昭","冲突":"回望","情绪":"空",'
+    '"钩子":"雾里人影分开","字数":1000}]\n```'
+)
+DEEP_BEATS_SCRIPT = [S_PLAN, S_OUTLINE, S_BEATS, S_WRITE, S_WRITE, S_WRITE, S_REVIEW, S_REVISE]
+
+
+def test_deep_with_words_target_writes_one_call_per_beat(monkeypatch):
+    """有字数目标时「写作」必须按拍逐次调用：每拍自己的拍号、配额与本拍拍面。"""
+    world = make_world("deep", target_words=2000)
+    SettlementSpies().install(monkeypatch)
+    gate = FakeGate(DEEP_BEATS_SCRIPT)
+    install_stage_context(monkeypatch, gate)
+    result, _ = run_staged(world, gate)
+
+    assert gate.completed == ["规划", "编排", "细纲", "写作", "写作", "写作", "审校", "修订"]
+    write_prompts = [pr for st, pr in zip(gate.attempted, gate.prompts) if st == "写作"]
+    assert len(write_prompts) == 3, "细纲给了 3 拍就必须 3 次调用，不能又合并成一整章"
+    assert "第 1/3 拍" in write_prompts[0] and "山崖石桌" in write_prompts[0]
+    assert "不少于 400 字" in write_prompts[0], "500 字配额的硬下限是 400"
+    assert "第 3/3 拍" in write_prompts[2] and "不少于 800 字" in write_prompts[2], "2000-500-500=1000 字配额"
+    assert "【上一拍结尾】" not in write_prompts[0], "第一拍没有上一拍，不能凭空造衔接"
+    assert "写作产出标记" in write_prompts[1], "第二拍必须带上第一拍的尾巴做衔接"
+    assert result.get("ok") is True
+    # 三拍要先拼成整章再交给审校（假门的审校/修订各自吐固定文本，所以要看审校的输入）
+    review_prompt = [pr for st, pr in zip(gate.attempted, gate.prompts) if st == "审校"][0]
+    assert review_prompt.count("写作产出标记") == 3, "三拍都要拼进整章，不能丢拍"
+
+
+def test_resume_after_one_beat_continues_from_the_next_beat(monkeypatch):
+    """中断在第 1 拍之后重入：不能再重写第 1 拍，且必须仍走逐拍（不能退回整章一次写）。
+
+    这条是回归位：细纲段已落盘时会整段跳过，若不在重入时补解析细纲，拍计划就丢了，
+    于是「写作」会退化成一次整章调用——用户看到的就是"续跑后风格突变"。
+    """
+    world = make_world("deep", target_words=2000)
+    SettlementSpies().install(monkeypatch)
+    _, _, _, job, _ = world
+    job.stage_json = json.dumps(
+        {
+            "规划": {"text": S_PLAN, "at": "2026-11-28T00:00:00+00:00"},
+            "编排": {"text": S_OUTLINE, "at": "2026-11-28T00:00:01+00:00"},
+            "细纲": {"text": S_BEATS, "at": "2026-11-28T00:00:02+00:00"},
+            "写作#1": {"text": S_WRITE, "at": "2026-11-28T00:00:03+00:00"},
+        },
+        ensure_ascii=False,
+    )
+    gate = FakeGate([S_WRITE, S_WRITE, S_REVIEW, S_REVISE])
+    install_stage_context(monkeypatch, gate)
+    result, _ = run_staged(world, gate)
+
+    assert gate.completed == ["写作", "写作", "审校", "修订"], "第 1 拍已落盘，只该补第 2、3 拍"
+    resumed = [pr for st, pr in zip(gate.attempted, gate.prompts) if st == "写作"]
+    assert "第 2/3 拍" in resumed[0], f"续跑必须接着第 2 拍写，实得：{resumed[0][:40]!r}"
+    assert result.get("ok") is True
+
+
+def test_broken_beats_json_falls_back_to_single_chapter_call(monkeypatch):
+    """细纲格式坏了不能把整章判死：回退成一次整章生成，而不是报错。"""
+    world = make_world("deep", target_words=2000)
+    SettlementSpies().install(monkeypatch)
+    gate = FakeGate([S_PLAN, S_OUTLINE, "这不是 JSON", S_WRITE, S_REVIEW, S_REVISE])
+    install_stage_context(monkeypatch, gate)
+    result, _ = run_staged(world, gate)
+
+    assert gate.completed == ["规划", "编排", "细纲", "写作", "审校", "修订"], "细纲坏了 → 写作只该调一次"
+    assert result.get("ok") is True
+
+
+def test_off_and_standard_modes_stay_single_call_even_with_words_target(monkeypatch):
+    """有字数目标也不该改变标准档的形状：拆拍只属于深度档，别让老档位悄悄变贵。"""
+    world = make_world("standard", target_words=2000)
+    SettlementSpies().install(monkeypatch)
+    gate = FakeGate(STANDARD_SCRIPT)
+    install_stage_context(monkeypatch, gate)
+    result, _ = run_staged(world, gate)
+    assert gate.completed == ["写作", "审校", "修订"]
+    assert result.get("ok") is True
