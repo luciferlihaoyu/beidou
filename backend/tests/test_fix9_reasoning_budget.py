@@ -770,3 +770,29 @@ def test_retry_doubling_is_capped_by_configurable_ceiling(monkeypatch):
     asyncio.run(factory_mod._chat_text(make_config(), "sys", "写", max_tokens=30000))
 
     assert [request["max_tokens"] for request in requests] == [30000, 40000], "30000*2=60000 必须被上限压回 40000"
+
+
+def test_small_budget_raises_retry_by_measured_reasoning_not_just_doubling(monkeypatch, caplog):
+    """真机（2026-11-29 结算段）：预算 400 → 重试 800，而思考已吃掉 1315~1606 字推理，
+    第二轮照样 content=0，这段产出直接丢失。重试预算必须按实测思考量抬。"""
+    requests = install_stub(
+        monkeypatch,
+        [
+            sse_body(delta_chunk({"reasoning_content": "思" * 1600}, "length"), usage_chunk(3, 400)),
+            sse_body(
+                delta_chunk({"reasoning_content": "想"}),
+                delta_chunk({"content": "150 字摘要"}, "stop"),
+                usage_chunk(4, 40),
+            ),
+        ],
+    )
+    caplog.set_level(logging.INFO, logger="beidou.ai_factory")
+
+    text = asyncio.run(factory_mod._chat_text(make_config(), "sys", "压成摘要", max_tokens=400))
+
+    assert text == "150 字摘要"
+    budgets = [request["max_tokens"] for request in requests]
+    # 1600 字 ≈ 941 token ⇒ 941*2 + 1024 = 2906，远高于死板翻倍的 800
+    assert budgets[0] == 400
+    assert budgets[1] == 2906, budgets
+    assert "重试预算=2906" in caplog.text

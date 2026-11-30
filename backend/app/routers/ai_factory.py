@@ -43,6 +43,11 @@ import logging
 from ..failure_kinds import classify_failure, empty_output_error
 
 logger = logging.getLogger("beidou.ai_factory")
+
+#: 与 chapter_budget 同口径：中文约 1.7 字一个 token，把「思考了多少字」折成 token。
+CHARS_PER_TOKEN = 1.7
+#: 抬预算时给正文留的余量：思考量翻倍之外再加这一截，免得第二轮又卡在思考末尾。
+REASONING_HEADROOM_TOKENS = 1024
 from ..models import (
     AIConfig,
     AiChapterJob,
@@ -165,11 +170,20 @@ async def _chat_text(
     # （解析器必须内联写在 AsyncClient(...) 实参处：AST 契约测试按调用点表达式钉超时。）
     async with httpx.AsyncClient(timeout=llm_timeouts.openai_timeout(llm_timeouts.json_seconds())) as client:
         first_round_measurements: dict | None = None
+        # A5：第二轮预算由**第一轮的实测思考量**决定，所以不能在循环开头就算死——
+        # 原先这里固定 max_tokens*2，于是 400 的结算段只能拿到 800，而思考本身要 1300+ 字，
+        # 第二轮必然还是 content=0（真机 2026-11-29 实锤）。now 用这个变量把实测值带进下一轮。
+        next_round_budget: int | None = None
         for budget_round in range(2):
             # A3：翻倍重试的硬顶从写死的 24000 改为可配上限（Settings.chapter_budget_ceiling）。
             # 24000 低于 OpenAI 官方「推理+输出至少 25000」的建议线，是本轮 502 的结构性成因。
             request_max_tokens = (
-                max_tokens if budget_round == 0 else min(max_tokens * 2, settings.chapter_budget_ceiling)
+                max_tokens
+                if budget_round == 0
+                else min(
+                    next_round_budget if next_round_budget is not None else max_tokens * 2,
+                    settings.chapter_budget_ceiling,
+                )
             )
             retry_for_reasoning = False
             for attempt in range(2):
@@ -255,7 +269,17 @@ async def _chat_text(
                                 "reasoning": reasoning_chars,
                                 "budget": request_max_tokens,
                             }
-                            retry_budget = min(max_tokens * 2, settings.chapter_budget_ceiling)
+                            # A5：重试预算要按**实测思考量**抬，不能死板翻倍。
+                            # 真机（2026-11-29 结算段）：预算 400 → 重试 800，而思考本身已吃掉
+                            # 1315~1606 字推理 ⇒ 第二轮照样 content=0，这一段产出直接丢失。
+                            # 只用「思考字数」折算，不用 usage.completion——预算耗尽时它恒等于本次预算，
+                            # 拿它当依据等于又翻一倍（A3 复核：16000 会变成 33024，与既有口径的 32000 不符）。
+                            estimated = int(reasoning_chars / CHARS_PER_TOKEN)
+                            retry_budget = min(
+                                max(max_tokens * 2, estimated * 2 + REASONING_HEADROOM_TOKENS),
+                                settings.chapter_budget_ceiling,
+                            )
+                            next_round_budget = retry_budget
                             logger.info(
                                 "_chat_text 推理耗尽，配置「%s」模型 %s：第一轮 content=0/reasoning=%s 字，"
                                 "重试预算=%s tokens",
