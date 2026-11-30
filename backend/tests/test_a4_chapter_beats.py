@@ -133,3 +133,50 @@ def test_beat_quotas_treats_partial_numbers_as_missing():
     """只有部分拍给了字数 → 全按均摊，避免出现「一拍 500、一拍 20」的畸形分配。"""
     beats = [{"index": 1, "words": 500}, {"index": 2, "words": 0}]
     assert cb.beat_quotas(beats, 1000) == [500, 500]
+
+
+# ── 配额必须锚定章目标（真机实测教训：细纲给 6×1000 去写 2000 字的章）──────
+
+def test_beat_quotas_scale_down_when_outline_overshoots():
+    """细纲 6 拍各 1000 字 = 6000，去写 2000 字的章 → 整体缩放到目标。"""
+    beats = [{"index": i, "words": 1000} for i in range(1, 7)]
+    got = cb.beat_quotas(beats, 2000)
+    assert sum(got) == 2000, f"配额总和必须等于章目标，实得 {sum(got)}：{got}"
+    assert all(200 <= w <= 500 for w in got), f"每拍该在 333 上下，实得 {got}"
+
+
+def test_beat_quotas_scale_up_when_outline_undershoots():
+    """细纲 3 拍各 100 字 = 300，去写 2000 字的章 → 整体放大到目标。"""
+    beats = [{"index": i, "words": 100} for i in range(1, 4)]
+    got = cb.beat_quotas(beats, 2000)
+    assert sum(got) == 2000, got
+
+
+def test_beat_quotas_keep_outline_numbers_inside_tolerance():
+    """细纲自己算得差不离（±20% 内）就别改它：那是规划的收束意图。"""
+    beats = [{"index": 1, "words": 600}, {"index": 2, "words": 600}, {"index": 3, "words": 600}]
+    assert cb.beat_quotas(beats, 2000) == [600, 600, 600]
+
+
+def test_beat_quotas_never_go_below_the_single_scene_floor():
+    """缩放到 8 拍时每拍只有 250 字，仍要给够一个场面的最低量。"""
+    beats = [{"index": i, "words": 4000} for i in range(1, 9)]
+    got = cb.beat_quotas(beats, 2000)
+    assert all(w >= cb.MIN_BEAT_WORDS for w in got), got
+
+
+def test_beat_spec_states_chapter_target_and_beat_count():
+    """细纲指令必须把「这一章多少字、拆几拍」写进去，否则模型按自己想象给字数。"""
+    spec = cb.beat_spec(2000)
+    assert spec.startswith("【段：细纲】"), "段名前缀不能丢"
+    assert "本章目标" in spec and "2000" in spec
+    assert "3 拍" in spec, f"2000 字该建议 3 拍，实得：{[l for l in spec.splitlines() if '本章目标' in l]}"
+    assert "不要超写" in spec
+
+
+def test_beat_spec_without_target_has_no_quota_clause():
+    """没有字数目标就不提目标（此时也不会走逐拍）。"""
+    spec = cb.beat_spec(0)
+    assert spec.startswith("【段：细纲】")
+    assert "【本章目标】" not in spec, "没有目标就不该出现目标区块"
+    assert "不要超写" not in spec

@@ -38,7 +38,7 @@ from .routers.ai_factory import (
     _update_state_files,
 )
 from .chapter_split import _maybe_split_chapter
-from .chapter_beats import BEAT_SPEC, beat_prompt, beat_quotas, parse_beats
+from .chapter_beats import beat_prompt, beat_quotas, beat_spec, parse_beats
 from .chapter_budget import budget_for_segment, budget_for_words
 from .anti_llm import detect
 from .deps import count_words
@@ -67,7 +67,6 @@ _STAGE_SPECS: dict[str, str] = {
         "【段：编排】你是场景编排师。基于给定的本章剧情规划，把它编排成有序场景序列："
         "每个场景一行，注明地点、出场人物、情节推进作用与场景衔接。只输出场景序列，不要写正文。"
     ),
-    "细纲": BEAT_SPEC,
     "写作": (
         "【段：写作】你是网文写手。基于给定的素材写出本章完整正文："
         "段落短小、对话生动、章末留钩子。只输出正文，不要章节标题、不要任何解释。"
@@ -85,6 +84,13 @@ _STAGE_SPECS: dict[str, str] = {
 #: 规划/编排/审校/修订这些「非正文」段的额度。它们产出远少于整章，但推理量不一定小，
 #: 所以同样走 A3 的预算函数（含推理预留、不写死数字）。
 _STAGE_MAX_TOKENS = budget_for_words(2000)
+
+
+def _spec_for(stage: str, target_words: int) -> str:
+    """取某一段的指令。细纲段要带上本章目标字数与拍数口径，所以按章现算。"""
+    if stage == "细纲":
+        return beat_spec(target_words)
+    return _STAGE_SPECS[stage]
 
 
 async def _stage_chat(llm, system: str, prompt: str, *, max_tokens: int, usage_sink: dict) -> str:
@@ -205,13 +211,13 @@ async def run_staged_chapter(p, novel, job, chapter, num: int, db) -> dict:
             if prev_text is None:
                 # 第 1 段（或其上游全部缺失）：唯一拿全量 context 的段
                 context = await _assemble_context(p, novel, chapter, job, db)
-                spec = _STAGE_SPECS[stage]
+                spec = _spec_for(stage, target_words)
                 if stage == "写作" and target_words > 0:
                     spec += f"\n本章正文不少于 {target_words} 字（硬下限）。"
                 prompt = f"{spec}\n\n{context}"
             else:
                 # 段间只传上一段产出：全量历史与原始 context 不重传（成本铁律）
-                spec = _STAGE_SPECS[stage]
+                spec = _spec_for(stage, target_words)
                 if stage == "写作" and target_words > 0:
                     spec += f"\n本章正文不少于 {target_words} 字（硬下限）。"
                 prompt = f"{spec}\n\n【上一环节产出】\n{prev_text}"

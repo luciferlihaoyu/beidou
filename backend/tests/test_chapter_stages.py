@@ -847,3 +847,38 @@ def test_off_and_standard_modes_stay_single_call_even_with_words_target(monkeypa
     result, _ = run_staged(world, gate)
     assert gate.completed == ["写作", "审校", "修订"]
     assert result.get("ok") is True
+
+
+def test_outline_stage_prompt_carries_chapter_target(monkeypatch):
+    """细纲段的提示词里必须有本章目标字数——没有它，模型会自己定每拍 1000 字。"""
+    world = make_world("deep", target_words=2000)
+    SettlementSpies().install(monkeypatch)
+    gate = FakeGate(DEEP_BEATS_SCRIPT)
+    install_stage_context(monkeypatch, gate)
+    run_staged(world, gate)
+    outline_prompt = [pr for st, pr in zip(gate.attempted, gate.prompts) if st == "细纲"][0]
+    assert "本章目标" in outline_prompt and "2000 字" in outline_prompt
+
+
+def test_oversized_outline_quotas_are_scaled_before_writing(monkeypatch):
+    """细纲超发时必须先把配额压回章目标，再逐拍写（真机踩过：6×1000 写出了 8589 字）。"""
+    fat_beats = (
+        '```json\n[' + ",".join(
+            '{"序号":%d,"场景":"第%d拍","地点":"某处","人物":"甲","冲突":"小","情绪":"平","钩子":"接","字数":1000}'
+            % (i, i) for i in range(1, 7)
+        ) + "]\n```"
+    )
+    world = make_world("deep", target_words=2000)
+    SettlementSpies().install(monkeypatch)
+    gate = FakeGate([S_PLAN, S_OUTLINE, fat_beats] + [S_WRITE] * 6 + [S_REVIEW, S_REVISE])
+    install_stage_context(monkeypatch, gate)
+    result, _ = run_staged(world, gate)
+
+    write_prompts = [pr for st, pr in zip(gate.attempted, gate.prompts) if st == "写作"]
+    assert len(write_prompts) == 6
+    # 缩放后每拍 333 字左右（首拍吃掉取整残差），硬下限 80% ≈ 267 字
+    lows = [int(m) for pr in write_prompts for m in re.findall(r"不少于 (\d+) 字", pr)]
+    assert len(lows) == 6, lows
+    assert all(260 <= n <= 280 for n in lows), f"每拍下限该在 267 上下，实得 {lows}"
+    assert all(n <= 400 for n in lows), "不该再按细纲的 1000 字给配额"
+    assert result.get("ok") is True

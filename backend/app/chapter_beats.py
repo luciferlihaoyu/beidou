@@ -39,7 +39,26 @@ PREV_TAIL_CHARS = 300
 DIRECTION_CHARS = 400
 
 #: 细纲段要模型吐的 JSON 契约（字段缺失也能容忍，见 parse_beats）。
-BEAT_SPEC = (
+def beat_spec(target_words: int) -> str:
+    """细纲段指令：把「这一章多少字」「拆几拍」直接写进提示词。
+
+    实测教训（2026-11-29）：不写清目标，模型会按自己的想象给每拍 1000 字，
+    6 拍就是 6000 字——计划一旦脱离章目标，后面只能靠压缩和拆章补偿。
+    """
+    if target_words and target_words > 0:
+        beats = max(MIN_BEATS, min(MAX_BEATS, round(target_words / 600)))
+        each = f"每拍约 {round(target_words / beats)} 字"
+        quota = (
+            f"\n【本章目标】本章正文共 {target_words} 字，请拆成 {beats} 拍左右，{each}；"
+            f"各拍「字数」之和必须等于 {target_words}（允许 ±20%），**不要超写**——"
+            f"超出的字数不会变成更多内容，只会被压掉或把一章拆成几章。"
+        )
+    else:
+        quota = ""
+    return BEAT_SPEC_BASE + quota
+
+
+BEAT_SPEC_BASE = (
     "【段：细纲】你是章节细纲师。把给定的本章规划与场景序列，拆成 3–6 个**剧情节拍**"
     "（一拍是一个能独立成立的小场面，自带对话与描写）。"
     "只输出 JSON 数组，每个元素字段："
@@ -72,16 +91,39 @@ def allocate_words(total_words: int, beats: int) -> list[int]:
     return quotas
 
 
-def beat_quotas(beats: list[dict], target_words: int) -> list[int]:
-    """每拍的字数配额。
+#: 细纲自报字数与章目标的容忍带：落在这之间就照细纲写（保留规划的收束意图），
+#: 出了带就按比例缩放——**细纲只是计划，章目标才是契约**。
+QUOTA_LOW_RATIO = 0.8
+QUOTA_HIGH_RATIO = 1.25
+#: 单拍低于这个字数就写不出一个完整场面（人物说不完一句话），缩放时保底。
+MIN_BEAT_WORDS = 200
 
-    细纲**自己给了字数**就照它写（那是规划的结果，最后一拍多给是有意的收束），
-    只有全都没给或给了 0 才按章目标均摊——不要用均摊覆盖掉细纲的判断。
+
+def beat_quotas(beats: list[dict], target_words: int) -> list[int]:
+    """每拍的字数配额，**总和锚定章目标**。
+
+    细纲自报的字数在容忍带内就照它写（最后一拍多给是有意的收束）；
+    出了带就整体按比例缩放，因为真正要兑现的是「这一章 N 字」——
+    实测（2026-11-29 真机）：细纲给 6 拍 × 1000 字 = 6000 字去写 2000 字的章，
+    逐拍照写得出 8589 字，再靠审校压回 2031 字并触发「过长自动拆 4 章」，
+    白烧 4 倍 token、还把那章的意图搞成了四章。配额不锚定，后面全是补偿动作。
     """
     words = [int(b.get("words") or 0) for b in beats]
-    if words and all(w > 0 for w in words):
+    if not words or not all(w > 0 for w in words):
+        return allocate_words(target_words, len(beats))
+    planned = sum(words)
+    if target_words <= 0 or planned <= 0:
         return words
-    return allocate_words(target_words, len(beats))
+    ratio = planned / target_words
+    if QUOTA_LOW_RATIO <= ratio <= QUOTA_HIGH_RATIO:
+        return words
+    scaled = [max(MIN_BEAT_WORDS, round(w * target_words / planned)) for w in words]
+    # 取整后把差额并到最长的一拍，避免出现总和 1998/2002 这种残差
+    diff = target_words - sum(scaled)
+    if diff:
+        i = scaled.index(max(scaled))
+        scaled[i] = max(MIN_BEAT_WORDS, scaled[i] + diff)
+    return scaled
 
 
 def _extract_json_array(text: str):
