@@ -127,17 +127,32 @@ def beat_quotas(beats: list[dict], target_words: int) -> list[int]:
 
 
 def _extract_json_array(text: str):
-    """从模型输出里抠出 JSON 数组（容忍 ```json 围栏与前后废话）。"""
+    """从模型输出里抠出 JSON 数组（容忍 ```json 围栏、前后废话、以及丢括号）。
+
+    真机（2026-11-29，deepseek-v4.1-flash 充当计划模型）：它把数组写成
+    ``{...},\n{...},\n{...}]``——**开头那个 ``[`` 丢了**，结尾还在。按原逻辑
+    ``find("[") == -1`` 直接判"不是 JSON 数组"，整条逐拍路径静默退回整章生成，
+    而模型其实把每一拍都写对了。便宜模型这种"丢首括号"很常见，必须接住。
+    """
     t = (text or "").strip()
     t = re.sub(r"^```(?:json)?\s*", "", t)
     t = re.sub(r"\s*```$", "", t)
     start, end = t.find("["), t.rfind("]")
-    if start == -1 or end <= start:
-        return None
-    try:
-        return json.loads(t[start : end + 1])
-    except json.JSONDecodeError:
-        return None
+    if start != -1 and end > start:
+        try:
+            return json.loads(t[start : end + 1])
+        except json.JSONDecodeError:
+            pass
+    # 丢开括号的修复：首字符是 { 且至少有两个对象，就人为补成数组再试。
+    body = t
+    if "}" in body:
+        body = body[: body.rfind("}") + 1]
+    if body.lstrip().startswith("{") and "},{" in body.replace(" ", "").replace("\n", ""):
+        try:
+            return json.loads("[" + body.lstrip().lstrip(",") + "]")
+        except json.JSONDecodeError:
+            return None
+    return None
 
 
 def _pick(raw: dict, key: str) -> str:

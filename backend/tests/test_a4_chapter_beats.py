@@ -182,3 +182,35 @@ def test_beat_spec_without_target_has_no_quota_clause():
     assert spec.startswith("【段：细纲】")
     assert "【本章目标】" not in spec, "没有目标就不该出现目标区块"
     assert "不要超写" not in spec
+
+
+# ── 便宜计划模型的"丢首括号"必须接住（真机 deepseek-v4.1-flash 实测形状）──
+
+def test_parse_beats_repairs_array_missing_the_opening_bracket():
+    """模型输出 `{...},\n{...}]`（开头 [ 丢了，结尾还在）——真机形状，必须解析成功。
+
+    按原逻辑 find("[")==-1 会判"不是 JSON 数组"，整条逐拍路径静默退回整章生成，
+    而模型其实每一拍都写对了。
+    """
+    text = (
+        '{\n  "序号": 1, "场景": "第一拍", "地点": "旧库", "人物": "甲", "冲突": "小",'
+        ' "情绪": "紧", "钩子": "接", "字数": 667\n  },\n'
+        '  {\n  "序号": 2, "场景": "第二拍", "地点": "试验台", "人物": "乙", "冲突": "中",'
+        ' "情绪": "缓", "钩子": "转", "字数": 666\n  }\n]'
+    )
+    beats = cb.parse_beats(text)
+    assert [b["index"] for b in beats] == [1, 2]
+    assert [b["words"] for b in beats] == [667, 666]
+
+
+def test_parse_beats_still_rejects_genuine_garbage():
+    """修复不许把真正的垃圾也当数组收下（否则等于把"解析失败"这条护栏拆了）。
+
+    断言**具体错误文案**而不是笼统的 ValueError：单对象若被宽松修复包成数组，会改报
+    「至少需要 2 拍」——那是另一条护栏，掩盖不了"这里本该判不是数组"。
+    """
+    for bad in ("我看不出该怎么拆。", ""):
+        with pytest.raises(ValueError, match="不是 JSON 数组"):
+            cb.parse_beats(bad)
+    with pytest.raises(ValueError, match="不是 JSON 数组"):
+        cb.parse_beats('{"序号": 1, "场景": "单个对象", "字数": 2000}')
