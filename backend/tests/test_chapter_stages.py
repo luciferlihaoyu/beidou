@@ -33,7 +33,7 @@ from app.models import AiChapterJob, AiProject, User
 
 # ---------------------------------------------------------------- 替身世界
 
-def make_world(pipeline="off", target_words=None):
+def make_world(pipeline="off", target_words=None, plan_route=None, review_route=None):
     """与探针同形状的最小世界：p/novel/chapter/job/db 全是替身，零真库。"""
     p = SimpleNamespace(
         id=1,
@@ -51,6 +51,8 @@ def make_world(pipeline="off", target_words=None):
         tokens_completion=0,
         chapter_llm=None,
         summary_llm=None,
+        outline_llm=plan_route,
+        review_llm=review_route,
         context_recent_chapters=2,
         context_extra_chapters="[]",
         kb_query="",
@@ -102,9 +104,11 @@ class FakeGate:
         self.completed: list[str] = []
         self.prompts: list[str] = []
         self.systems: list[str] = []
+        self.llms: list[object] = []
 
     async def __call__(self, llm, system, prompt, *, max_tokens=4000, usage_sink=None):
         self.systems.append(system)
+        self.llms.append(llm)
         self.prompts.append(prompt)
         m = re.match(r"【段：(.+?)】", prompt)
         assert m is not None, f"分段 prompt 必须以【段：X】开头，实得前 30 字：{prompt[:30]!r}"
@@ -190,7 +194,10 @@ def install_stage_context(monkeypatch, gate):
         return EXPECT.FAKE_CONTEXT
 
     async def fake_pick_config(user, db, route_field):
-        return SimpleNamespace(id=9, name="fake", base_url="https://upstream.invalid", api_key="k", model="m")
+        return SimpleNamespace(
+            id=9, name="fake", base_url="https://upstream.invalid", api_key="k",
+            model="m", route=route_field,
+        )
 
     def fake_detect(t):
         return {"score": 85, "issues": []}
@@ -199,6 +206,11 @@ def install_stage_context(monkeypatch, gate):
     monkeypatch.setattr(cs, "_pick_config", fake_pick_config)
     monkeypatch.setattr(cs, "detect", fake_detect)
     monkeypatch.setattr(cs, "_stage_chat", gate)
+
+
+def routes_by_stage(gate):
+    """把「每段用了哪个模型配置」提出来：{段名: route_field}。"""
+    return {st: getattr(llm, "route", None) for st, llm in zip(gate.attempted, gate.llms)}
 
 
 def run_staged(world, gate=None):
@@ -290,7 +302,10 @@ def _install_off_stubs(monkeypatch):
         return EXPECT.FAKE_CONTEXT
 
     async def fake_pick_config(user, db, route_field):
-        return SimpleNamespace(id=9, name="fake", base_url="https://upstream.invalid", api_key="k", model="m")
+        return SimpleNamespace(
+            id=9, name="fake", base_url="https://upstream.invalid", api_key="k",
+            model="m", route=route_field,
+        )
 
     async def fake_split(p, novel, job, chapter, t, db):
         return 1
@@ -897,3 +912,35 @@ def test_review_and_revise_stages_are_told_the_chapter_target(monkeypatch):
         prompt = [pr for st, pr in zip(gate.attempted, gate.prompts) if st == stage][0]
         assert "【本章目标】2000 字" in prompt, f"{stage} 段没拿到章目标"
         assert "1800～2200 字" in prompt, f"{stage} 段没拿到压缩区间"
+
+
+def test_stages_route_to_their_own_model_tiers(monkeypatch):
+    """A6 分档：计划三段走 outline_llm，写作走 chapter_llm，收尾两段走 review_llm。
+
+    动机是真机 872 秒/章——三段"列计划"不必吃写作模型（思考型）的钱和时间。
+    """
+    world = make_world("deep", target_words=2000, plan_route="2@fast-plan", review_route="2@review")
+    SettlementSpies().install(monkeypatch)
+    gate = FakeGate(DEEP_BEATS_SCRIPT)
+    install_stage_context(monkeypatch, gate)
+    run_staged(world, gate)
+
+    routes = routes_by_stage(gate)
+    assert routes["规划"] == "2@fast-plan"
+    assert routes["编排"] == "2@fast-plan"
+    assert routes["细纲"] == "2@fast-plan"
+    for beat_stage in [k for k in routes if k.startswith("写作#")]:
+        assert routes[beat_stage] is None, f"{beat_stage} 该走写作模型（chapter_llm）"
+    assert routes["审校"] == "2@review"
+    assert routes["修订"] == "2@review"
+
+
+def test_without_tier_fields_every_stage_uses_the_chapter_model(monkeypatch):
+    """没设分档字段 → 全部退回写作模型，行为与分档前完全一致（老项目零影响）。"""
+    world = make_world("deep", target_words=2000)
+    SettlementSpies().install(monkeypatch)
+    gate = FakeGate(DEEP_BEATS_SCRIPT)
+    install_stage_context(monkeypatch, gate)
+    run_staged(world, gate)
+
+    assert all(route is None for route in routes_by_stage(gate).values())

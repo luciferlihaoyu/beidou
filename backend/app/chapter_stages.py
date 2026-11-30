@@ -91,6 +91,21 @@ _STAGE_MAX_TOKENS = budget_for_words(2000)
 _COMPRESS_STAGES = ("审校", "修订")
 
 
+#: 只"列计划"的段：这三段产出的是结构，不是文笔，走便宜快的模型即可。
+PLAN_STAGES = ("规划", "编排", "细纲")
+#: 收尾段：审读与润色，走审校模型（未设则退回写作模型）。
+REVIEW_STAGES = ("审校", "修订")
+
+
+def _llm_for_stage(stage: str, plan_llm, chapter_llm, review_llm):
+    """按段挑模型：计划段 / 写作段 / 收尾段。"""
+    if stage in PLAN_STAGES:
+        return plan_llm
+    if stage in REVIEW_STAGES:
+        return review_llm
+    return chapter_llm
+
+
 def _spec_for(stage: str, target_words: int) -> str:
     """取某一段的指令。细纲段要带上本章目标字数与拍数口径；收尾段要带上压缩目标。"""
     if stage == "细纲":
@@ -174,6 +189,22 @@ async def run_staged_chapter(p, novel, job, chapter, num: int, db) -> dict:
     chapter_llm = await _pick_config(user, db, p.chapter_llm)
     summary_llm = await _pick_config(user, db, p.summary_llm)
 
+    # A6 分档：列计划用的是"把已知信息排成结构"，落笔与收尾才吃文笔与审读能力。
+    # 三段各取各自的配置字段，**没设就退回写作模型**（与旧行为逐字节一致，不改变既有项目）。
+    # 真机动机：整章 6 段全走思考模型要 872 秒，其中规划/编排/细纲三段纯在"想计划"。
+    chapter_route = getattr(p, "chapter_llm", None)
+    plan_route = getattr(p, "outline_llm", None) or chapter_route
+    review_route = getattr(p, "review_llm", None) or chapter_route
+    plan_llm = chapter_llm if plan_route == chapter_route else await _pick_config(user, db, plan_route)
+    review_llm = chapter_llm if review_route == chapter_route else await _pick_config(user, db, review_route)
+    logger.info(
+        "章节分档：计划=%s/%s 写作=%s/%s 收尾=%s/%s（job=%s）",
+        getattr(plan_llm, "name", "?"), getattr(plan_llm, "model", "?"),
+        getattr(chapter_llm, "name", "?"), getattr(chapter_llm, "model", "?"),
+        getattr(review_llm, "name", "?"), getattr(review_llm, "model", "?"),
+        getattr(job, "id", "?"),
+    )
+
     job.status = "writing"
     job.started_at = utcnow()
     job.attempt += 1
@@ -244,6 +275,7 @@ async def run_staged_chapter(p, novel, job, chapter, num: int, db) -> dict:
             stage_budget = (
                 budget_for_words(getattr(p, "target_chapter_words", None)) if stage == "写作" else _STAGE_MAX_TOKENS
             )
+            stage_llm = _llm_for_stage(stage, plan_llm, chapter_llm, review_llm)
             if stage == "写作" and beat_plan:
                 # A4：逐拍生成——每拍一次调用、一份自己的额度、一个自己的落盘点（断点粒度到拍）。
                 # 拍间只带上一拍的尾巴（beat_prompt 内部裁到 PREV_TAIL_CHARS），绝不重传全文。
@@ -259,7 +291,7 @@ async def run_staged_chapter(p, novel, job, chapter, num: int, db) -> dict:
                     sinks.append(beat_sink)  # 先挂账后调用（与上面同一条铁律）
                     beat_text = (
                         await _stage_chat(
-                            chapter_llm,
+                            stage_llm,
                             system,
                             beat_prompt(
                                 beat,
@@ -283,7 +315,7 @@ async def run_staged_chapter(p, novel, job, chapter, num: int, db) -> dict:
                 text = "\n\n".join(parts)
             else:
                 text = (
-                    await _stage_chat(chapter_llm, system, prompt, max_tokens=stage_budget, usage_sink=sink)
+                    await _stage_chat(stage_llm, system, prompt, max_tokens=stage_budget, usage_sink=sink)
                 ).strip()
 
             if stage == "写作":
