@@ -882,3 +882,18 @@ def test_oversized_outline_quotas_are_scaled_before_writing(monkeypatch):
     assert all(260 <= n <= 280 for n in lows), f"每拍下限该在 267 上下，实得 {lows}"
     assert all(n <= 400 for n in lows), "不该再按细纲的 1000 字给配额"
     assert result.get("ok") is True
+
+
+def test_review_and_revise_stages_are_told_the_chapter_target(monkeypatch):
+    """收尾两段必须知道章目标：逐拍会写到目标的 1.4~1.6 倍（真机实测 3231 字对 2000 字），
+    不给目标它们只做润色、压不下来（2789 字就是这么留下的）。"""
+    world = make_world("deep", target_words=2000)
+    SettlementSpies().install(monkeypatch)
+    gate = FakeGate(DEEP_BEATS_SCRIPT)
+    install_stage_context(monkeypatch, gate)
+    run_staged(world, gate)
+
+    for stage in ("审校", "修订"):
+        prompt = [pr for st, pr in zip(gate.attempted, gate.prompts) if st == stage][0]
+        assert "【本章目标】2000 字" in prompt, f"{stage} 段没拿到章目标"
+        assert "1800～2200 字" in prompt, f"{stage} 段没拿到压缩区间"

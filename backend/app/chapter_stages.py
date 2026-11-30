@@ -86,11 +86,23 @@ _STAGE_SPECS: dict[str, str] = {
 _STAGE_MAX_TOKENS = budget_for_words(2000)
 
 
+#: 收尾段（审校/修订）要按章目标压字数：真机实测里逐拍会写到目标的 1.4~1.6 倍，
+#: 不给目标它们只做"润色"，压不下来（2789 字对 2000 字目标就是这么来的）。
+_COMPRESS_STAGES = ("审校", "修订")
+
+
 def _spec_for(stage: str, target_words: int) -> str:
-    """取某一段的指令。细纲段要带上本章目标字数与拍数口径，所以按章现算。"""
+    """取某一段的指令。细纲段要带上本章目标字数与拍数口径；收尾段要带上压缩目标。"""
     if stage == "细纲":
         return beat_spec(target_words)
-    return _STAGE_SPECS[stage]
+    spec = _STAGE_SPECS[stage]
+    if stage in _COMPRESS_STAGES and target_words > 0:
+        lo, hi = int(target_words * 0.9), int(target_words * 1.1)
+        spec += (
+            f"\n【本章目标】{target_words} 字。若给定正文明显超出，请压到 {lo}～{hi} 字："
+            "删掉重复叙述、无信息量的动作与情绪铺陈，**保留全部关键转折、线索与人物关系**。"
+        )
+    return spec
 
 
 async def _stage_chat(llm, system: str, prompt: str, *, max_tokens: int, usage_sink: dict) -> str:

@@ -85,7 +85,9 @@ def test_beat_prompt_keeps_single_stage_prefix_and_carries_quota():
     assert prompt.startswith("【段：写作】"), "整条链路靠这个前缀识别段名，且只能出现一次"
     assert prompt.count("【段：") == 1
     assert "第 2/4 拍" in prompt
-    assert "不少于 400 字" in prompt and "不超过 750 字" in prompt
+    # 上限从 1.5 收到 1.2：真机实测 1.5 倍上限时模型仍写到 2 倍，压缩负担全落到收尾段
+    assert "不少于 400 字" in prompt and "不超过 600 字" in prompt
+    assert "写到目标字数就收尾" in prompt
     assert "二号月台" in prompt and "轨道上亮起一盏灯" in prompt
 
 

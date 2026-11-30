@@ -24,7 +24,7 @@ import re
 
 #: 一拍不少于/不多于配额的倍率（下硬上限防注水、防某拍写成小半章）。
 LOW_RATIO = 0.8
-HIGH_RATIO = 1.5
+HIGH_RATIO = 1.2
 
 #: 拍数上限：再多每拍就短到写不出场面了（截断而不报错，模型给多了也能用）。
 MAX_BEATS = 8
@@ -202,7 +202,8 @@ def beat_prompt(
         f"本拍冲突：{beat.get('conflict', '')}",
         f"情绪基调：{beat.get('mood', '')}",
         f"本拍结尾钩子：{beat.get('hook', '')}",
-        f"本拍字数：不少于 {lo} 字、不超过 {hi} 字（目标 {words} 字）。",
+        f"本拍字数：不少于 {lo} 字、不超过 {hi} 字（目标 {words} 字）。"
+        f"写到目标字数就收尾：宁可留白，不要灌水；超出的字数不会换来更多情节，只会被压掉。",
     ]
     if direction:
         lines.append(f"【本章走向】{direction[:DIRECTION_CHARS]}")
