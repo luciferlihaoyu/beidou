@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import logging
 from datetime import datetime, timezone
 
 from sqlalchemy import select
@@ -46,6 +47,11 @@ import httpx
 #   BEIDOU_NIGHTLY_TZ=Asia/Shanghai   （默认，作者本地时区；设 "local" 用容器时区）
 #   BEIDOU_NIGHTLY_HOURS=2,3,4        （窗口内的小时，逗号分隔）
 import os as _os
+
+# 批次病根修复①：这个模块过去一行日志都不打——批次死在哪一步、为什么死，
+# docker logs 里零痕迹（12-07 事故复盘的直接痛点）。现在启动/结束/单章异常/批级异常全留痕。
+logger = logging.getLogger(__name__)
+
 
 def _nightly_hours() -> tuple[int, ...]:
     raw = _os.getenv("BEIDOU_NIGHTLY_HOURS", "2,3,4")
@@ -444,6 +450,31 @@ import asyncio
 # 在跑的后台任务注册表：project_id -> 状态 dict（内存态，进程重启即清——足够用，
 # 因为任务本身的生命周期也只在本进程内）
 BG_TASKS: dict[int, dict] = {}
+# 后台任务句柄强引用（批次病根修复②）：asyncio 官方文档明确警告「create_task 的返回值
+# 不保存引用，任务可能中途被 GC 回收」——12-07 事故批次无声死掉的嫌疑之一。任务结束由
+# done_callback 自动清除，不积攒。
+BG_TASK_HANDLES: dict[int, asyncio.Task] = {}
+
+
+async def _pick_pending_jobs(db, project: AiProject, novel: Novel, count: int, job_ids: list[int] | None) -> tuple[list, dict]:
+    """选出一批要跑的任务（批次病根修复④）：夜跑循环与启动排队数共用同一套口径。
+
+    返回 (pending, number_map)；pending 已按章号排序并按 count 截断（job_ids 点名模式不截断）。
+    """
+    jobs = ((await db.execute(select(AiChapterJob).where(AiChapterJob.project_id == project.id))).scalars().all())
+    chapters = ((await db.execute(select(Chapter).where(Chapter.novel_id == project.novel_id))).scalars().all())
+    volumes = ((await db.execute(select(Volume).where(Volume.novel_id == project.novel_id))).scalars().all())
+    ordered = order_chapters(chapters, volumes)
+    number_map = {c.id: i + 1 for i, c in enumerate(ordered)}
+    pending = [j for j in jobs if j.status in ("pending", "failed") and j.chapter_id]
+    if job_ids:
+        # 指定章节模式（单章后台生成）：只跑点名的 job，忽略 count
+        wanted = set(job_ids)
+        pending = [j for j in pending if j.id in wanted]
+    pending.sort(key=lambda j: number_map.get(j.chapter_id or 0, 99999))
+    if not job_ids:
+        pending = pending[: max(1, min(count, 10))]
+    return pending, number_map
 
 
 async def run_batch_background(project_id: int, user_id: int, count: int, job_ids: list[int] | None = None) -> None:
@@ -463,20 +494,9 @@ async def run_batch_background(project_id: int, user_id: int, count: int, job_id
                 entry.update(running=False, error="小说不存在")
                 return
 
-            jobs = ((await db.execute(select(AiChapterJob).where(AiChapterJob.project_id == p.id))).scalars().all())
-            chapters = ((await db.execute(select(Chapter).where(Chapter.novel_id == p.novel_id))).scalars().all())
-            volumes = ((await db.execute(select(Volume).where(Volume.novel_id == p.novel_id))).scalars().all())
-            ordered = order_chapters(chapters, volumes)
-            number_map = {c.id: i + 1 for i, c in enumerate(ordered)}
-            pending = [j for j in jobs if j.status in ("pending", "failed") and j.chapter_id]
-            if job_ids:
-                # 指定章节模式（单章后台生成）：只跑点名的 job，忽略 count
-                wanted = set(job_ids)
-                pending = [j for j in pending if j.id in wanted]
-            pending.sort(key=lambda j: number_map.get(j.chapter_id or 0, 99999))
-            if not job_ids:
-                pending = pending[: max(1, min(count, 10))]
+            pending, number_map = await _pick_pending_jobs(db, p, novel, count, job_ids)
             entry["total"] = len(pending)
+            logger.info("后台连跑启动：project=%s 待跑 %s 章（count=%s job_ids=%s）", project_id, len(pending), count, job_ids)
 
             low_streak = 0
             for job in pending:
@@ -485,28 +505,41 @@ async def run_batch_background(project_id: int, user_id: int, count: int, job_id
                     break
 # u5：取章必须带归属作用域（Chapter.novel_id == p.novel_id）。改前的 db.get(Chapter, id)
 # 只按主键取，是 deps.py 头注那个「拿别人的章 id 就能读写」的写入侧残余。取不到仍 continue。
-                chapter = await load_chapter_in_project(db, p, job.chapter_id)
-                if chapter is None:
-                    continue
-                num = number_map.get(chapter.id, 0)
-                title = chapter_display_title(chapter.title, num)
-                entry["current"] = title
+                # 批次病根修复①：单章的一切意外只损失那一章——过去这里任何异常直接炸穿
+                # 循环、被外层 except 静默吞掉，一章炸 = 整批无声死，后面的章永远不跑
+                # （12-07 项目 3：62 章失败后 63-66 尝试次数恒 0）。
+                title = None
+                try:
+                    chapter = await load_chapter_in_project(db, p, job.chapter_id)
+                    if chapter is None:
+                        continue
+                    num = number_map.get(chapter.id, 0)
+                    title = chapter_display_title(chapter.title, num)
+                    entry["current"] = title
 
-                def _note_retry(exc: Exception, _title=title) -> None:
-                    # 进度里注明「重试中」（轮询可见）
-                    entry["current"] = f"{_title}（重试中：{str(exc)[:60]}）"
+                    def _note_retry(exc: Exception, _title=title) -> None:
+                        # 进度里注明「重试中」（轮询可见）
+                        entry["current"] = f"{_title}（重试中：{str(exc)[:60]}）"
 
-                r = await _generate_one_with_retry(p, novel, job, chapter, num, db, on_retry=_note_retry)
-                entry["results"].append(r)
-                if r.get("ok"):
-                    entry["done"] += 1
-                    if r.get("deai_score", 100) < 60:
-                        low_streak += 1
-                        if low_streak >= 2:
-                            entry["results"].append({"ok": False, "error": "质量门禁：连续 2 章 AI 味 <60，提前收工"})
-                            break
-                    else:
-                        low_streak = 0
+                    r = await _generate_one_with_retry(p, novel, job, chapter, num, db, on_retry=_note_retry)
+                    entry["results"].append(r)
+                    if r.get("ok"):
+                        entry["done"] += 1
+                        if r.get("deai_score", 100) < 60:
+                            low_streak += 1
+                            if low_streak >= 2:
+                                entry["results"].append({"ok": False, "error": "质量门禁：连续 2 章 AI 味 <60，提前收工"})
+                                break
+                        else:
+                            low_streak = 0
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "后台连跑单章异常（project=%s job=%s 章=%s）：%s",
+                        project_id, job.id, title, exc, exc_info=True,
+                    )
+                    entry["results"].append(
+                        {"title": title, "ok": False, "error": str(exc)[:120], "reason_code": "batch_loop"}
+                    )
                 entry["current"] = ""
 
             # FIX-8D 批末自动续写：一批跑完后 pending 不足且未达标 → 补一批大纲。
@@ -532,29 +565,52 @@ async def run_batch_background(project_id: int, user_id: int, count: int, job_id
             except Exception as exc:  # noqa: BLE001
                 entry["results"].append({"ok": False, "error": f"大纲自动续写失败：{str(exc)[:120]}"})
     except Exception as exc:  # noqa: BLE001
+        # 批次病根修复①：批级异常必须留服务器日志——过去只写内存字段，docker logs 里
+        # 零痕迹，批次死在哪一步都查不到（12-07 事故复盘的直接痛点）。
+        logger.exception("后台连跑异常（project=%s）：%s", project_id, exc)
         entry["error"] = str(exc)[:200]
     finally:
         entry["running"] = False
         entry["finished_at"] = datetime.now(timezone.utc).isoformat()
+        logger.info(
+            "后台连跑结束：project=%s 完成 %s/%s 章 error=%r", project_id, entry.get("done"), entry.get("total"), entry.get("error")
+        )
 
 
 async def start_batch_background(project_id: int, user_id: int, count: int, job_ids: list[int] | None = None) -> dict:
-    """启动后台连跑；同项目互斥（在跑则拒绝）。返回初始状态。"""
+    """启动后台连跑；同项目互斥（在跑则拒绝）。返回初始状态（含真实排队数 queued）。
+
+    批次病根修复②④：task 句柄强引用（防 GC 中途回收）；queued 按真实待跑任务数算，
+    前端不再复读用户填的数字。
+    """
     existing = BG_TASKS.get(project_id)
     if existing and existing.get("running"):
         return {"ok": False, "error": "该项目已有后台连跑在执行", "status": existing}
+    queued = 0
+    try:
+        async with SessionLocal() as db:
+            p = await db.get(AiProject, project_id)
+            novel = await db.get(Novel, p.novel_id) if p is not None and p.novel_id else None
+            if p is not None and novel is not None and p.status == "writing":
+                pending, _number_map = await _pick_pending_jobs(db, p, novel, count, job_ids)
+                queued = len(pending)
+    except Exception:  # noqa: BLE001  排队数只是预估，算不出来不许挡启动（循环自己会再算并纠偏）
+        logger.warning("后台连跑排队数预估失败（project=%s）", project_id, exc_info=True)
+        queued = 0
     BG_TASKS[project_id] = {
         "running": True,
         "done": 0,
-        "total": 0,
+        "total": queued,
         "current": "",
         "results": [],
         "error": "",
         "stop_requested": False,
         "started_at": datetime.now(timezone.utc).isoformat(),
     }
-    asyncio.create_task(run_batch_background(project_id, user_id, count, job_ids))
-    return {"ok": True, "status": BG_TASKS[project_id]}
+    task = asyncio.create_task(run_batch_background(project_id, user_id, count, job_ids))
+    BG_TASK_HANDLES[project_id] = task
+    task.add_done_callback(lambda _t, pid=project_id: BG_TASK_HANDLES.pop(pid, None))
+    return {"ok": True, "queued": queued, "status": BG_TASKS[project_id]}
 
 
 def get_batch_background(project_id: int) -> dict | None:
