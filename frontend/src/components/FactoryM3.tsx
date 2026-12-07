@@ -73,8 +73,18 @@ export function BatchRunDialog({
   async function startBg() {
     setBgStarting(true);
     try {
-      await aiFactoryBg.start(project.id, count);
-      toast.success(`后台连跑已启动（${count} 章）——窗口可关，进度在生成面板顶部可见`);
+      const r = await aiFactoryBg.start(project.id, count);
+      // 批次病根修复④：报真实排队数——你填 15、实际只有 8 章待跑，toast 必须说 8
+      const queued = typeof r.queued === "number" ? r.queued : null;
+      if (queued === 0) {
+        toast.info("没有待跑的章节（可能都已生成）——本次启动已忽略");
+      } else {
+        toast.success(
+          queued !== null
+            ? `后台连跑已启动，实际排队 ${queued} 章${queued < count ? `（你填的 ${count} 超出待跑数）` : ""}——窗口可关，进度在生成面板顶部可见`
+            : `后台连跑已启动——窗口可关，进度在生成面板顶部可见`,
+        );
+      }
       onOpenChange(false);
       onFinished();  // 触发一次刷新，进度卡立刻开始轮询
     } catch (e) {

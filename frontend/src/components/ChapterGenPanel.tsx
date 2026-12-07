@@ -221,7 +221,13 @@ export default function ChapterGenPanel({
     setRetryBusy(true);
     try {
       const r = await aiFactoryFailApi.retryFailed(project.id, 3);
-      toast.success(`已排入后台重试 ${r.queued} 章——进度见顶部状态卡`);
+      // 批次病根修复④：后端若拒绝启动（已有后台连跑在跑），必须如实报错——
+      // 过去 toast 无条件说「已排入」，用户以为在跑、实际没人动
+      if (r.status && r.status.ok === false) {
+        toast.error(r.status.error || "已有后台连跑在执行，等它跑完再重试");
+      } else {
+        toast.success(`已排入后台重试 ${r.queued} 章——进度见顶部状态卡`);
+      }
       loadJobs();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "重试失败");

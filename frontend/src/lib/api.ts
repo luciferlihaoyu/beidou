@@ -1107,7 +1107,9 @@ export interface BgBatchStatus {
 
 export const aiFactoryBg = {
   start: (projectId: number, count: number, jobIds?: number[]) =>
-    api.post<{ ok: boolean }>(`/api/ai-factory/projects/${projectId}/batch-bg/start`, {
+    // 批次病根修复④：queued = 后端按真实待跑任务算的排队数（用户填的数字会被
+    // ≤10 截断、被 pending 过滤削减——前端不再复读用户输入）
+    api.post<{ ok: boolean; queued?: number }>(`/api/ai-factory/projects/${projectId}/batch-bg/start`, {
       count,
       ...(jobIds?.length ? { job_ids: jobIds } : {}),
     }),
@@ -1206,7 +1208,7 @@ export const aiFactoryFailApi = {
     api.delete<{ ok: boolean }>(`/api/ai-factory/projects/${projectId}/jobs/${jobId}`),
   /** 一键重试全部失败章节（后台执行） */
   retryFailed: (projectId: number, count = 3) =>
-    api.post<{ queued: number; job_ids: number[] }>(
+    api.post<{ queued: number; job_ids: number[]; status?: { ok: boolean; error?: string } }>(
       `/api/ai-factory/projects/${projectId}/retry-failed`,
       { count }
     ),
