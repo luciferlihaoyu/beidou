@@ -239,6 +239,7 @@ async def batch_run(
         yield _sse({"event": "start", "total": total})
         done_n = 0
         low_quality_streak = 0  # 质量门禁：连续低分（AI味<60）达到 2 章自动暂停
+        fail_streak = 0  # 批次病根修复③：连续生成失败达到 2 章自动熔断（模型层面坏了别烧额度）
         for job in pending:
             # u0a：批量循环同样必须经共享归属入口。旧写法只在 chapter is None 时
             # continue——跨用户章畅通无阻进生成流。归属不成立 = 该 job 被跳过，
@@ -352,11 +353,25 @@ async def batch_run(
                     break
 
                 if gen_error:
-                    # 二次失败才标 failed（SSE 路径生成失败仍属关键问题：停止并回报）
-                    yield _sse({"event": "error", "message": f"重试后仍失败：{gen_error}", "job_id": job.id, "title": title})
+                    # 批次病根修复③：一章失败只损失那一章——过去这里 `return` 直接终止整批，
+                    # 62 章卡住 → 63-66 永远不跑（12-07 事故）。失败原因也要落 job 行，
+                    # 否则列表里只有 status=failed、看不出为什么（与夜跑路径同口径）。
+                    reason = f"重试后仍失败：{gen_error}"[:2000]
+                    yield _sse({"event": "error", "message": reason, "job_id": job.id, "title": title})
                     job.status = "failed"
+                    job.last_error = reason
+                    job.last_error_code = classify_failure(reason).code
                     await db.commit()
-                    return
+                    fail_streak += 1
+                    if fail_streak >= 2:
+                        yield _sse({
+                            "event": "paused",
+                            "reason": f"连续 {fail_streak} 章生成失败，已自动暂停——请检查写作模型/配置后重跑（最近错误：{gen_error[:80]}）",
+                            "done": done_n,
+                            "total": total,
+                        })
+                        return
+                    continue
 
                 # ---- FIX-8A 字数下限补足（先补足、再改写、再拆分）----
                 # 复评顺手 5：补足轮 token 精确入账（usage_sink 回填，生成完成处并入记账）
@@ -471,6 +486,7 @@ async def batch_run(
                 job.finished_at = datetime.now(timezone.utc)
                 await db.commit()
                 done_n += 1
+                fail_streak = 0  # 有成功章就清连败计数：熔断只认「连续」失败
 
                 # ---- 质量门禁：最终成稿 AI 味 <60 记一记，连续 2 章自动暂停 ----
                 final_score = detect(strip_html(chapter.content))["score"]
@@ -804,7 +820,8 @@ async def batch_bg_start(
     result = await start_batch_background(p.id, user.id, data.count, data.job_ids)
     if not result["ok"]:
         raise HTTPException(409, result["error"])
-    return {"ok": True}
+    # 批次病根修复④：排队数如实回传（前端 toast 不再复读用户填的数字）
+    return {"ok": True, "queued": result.get("queued", 0)}
 
 
 @router.get("/projects/{project_id}/batch-bg/status")

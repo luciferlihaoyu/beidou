@@ -1632,3 +1632,79 @@ class TestNightlyRegistersActiveJob:
         assert seen == [True], "生成期间必须登记在 ACTIVE_JOBS"
         assert job.id not in factory_mod.ACTIVE_JOBS, "跑完必须注销"
         assert job.started_at is not None
+
+
+class TestBatchRunFailureIsolation:
+    """批次病根修复③：batch_run 一章失败只损失那一章，不再无声终止整批。
+
+    12-07 项目 3 事故同款病根：第 62 章模型空返回 → 旧代码在终局块 `return`，
+    整批当场终止，63-66 章永远不跑。现在：失败章把原因落 job 行（列表可见），
+    跳过继续下一章；连续 2 章失败才熔断（模型层面坏了就别继续烧额度）。
+    """
+
+    def _run_multi(self, monkeypatch, *, n_jobs, fail_from_call):
+        """n_jobs 个任务共指一章；上游从第 fail_from_call 次请求起全部 502。"""
+        p = SimpleNamespace(
+            id=1, user_id=1, status="writing", novel_id=11, chapter_llm=None, summary_llm=None,
+            target_chapter_words=None, context_recent_chapters=2, reference_novel_id=None,
+            author_intent="", current_focus="", tokens_prompt=0, tokens_completion=0,
+        )
+        chapter = SimpleNamespace(
+            id=21, novel_id=11, volume_id=None, title="第一章 开局", sort_order=0,
+            content="<p>旧文</p>", word_count=0, status="draft",
+        )
+        novel = SimpleNamespace(id=11, title="测试之书", author="甲", genre="玄幻", description="")
+        jobs = [
+            SimpleNamespace(
+                id=70 + i, project_id=1, chapter_id=21, status="pending", attempt=0,
+                started_at=None, last_error="", last_error_code="", outline="主角入局",
+                summary="", actual_words=0, finished_at=None,
+            )
+            for i in range(n_jobs)
+        ]
+        db = make_batch_db(p, jobs[0], chapter, novel)
+        db.results = [list(jobs), [chapter], []]
+
+        calls = {"n": 0}
+
+        def ok_stream():
+            async def body():
+                for text in ("正" * 50, "文" * 50, "。" * 20):  # 合计 >100 字，避开「过短」重试支路
+                    yield ("data: " + json.dumps({"choices": [{"delta": {"content": text}}]}) + "\n\n").encode()
+                yield b"data: [DONE]\n\n"
+
+            return body()
+
+        def flaky_handler(request):
+            calls["n"] += 1
+            if calls["n"] >= fail_from_call:
+                return httpx.Response(502, content=b'{"error":"boom"}')
+            return httpx.Response(200, content=ok_stream())
+
+        batch_mod = install_batch_pipeline(monkeypatch, p=p, job=jobs[0], chapter=chapter, novel=novel, db=db)
+        patch_upstream(monkeypatch, flaky_handler)  # 覆盖 install 里那条全成功流
+        # 注意 batch_run 签名是 (project_id, count, user, db)：第二个位置参数是 count，
+        # 传 1 会把多章批砍成单章（既有生命周期测试正是故意传 1）。
+        chunks = asyncio.run(_collect_response(batch_mod.batch_run(1, max(3, n_jobs), fake_user(), db)))
+        return events_of(chunks), jobs, calls
+
+    def test_one_failed_chapter_does_not_end_the_batch(self, monkeypatch):
+        """第 2 章连试两次都 502：批必须跳过它继续收尾，且失败原因落 job 行。"""
+        evs, jobs, _calls = self._run_multi(monkeypatch, n_jobs=2, fail_from_call=2)
+        names = [e["event"] for e in evs]
+        assert "error" in names, "失败章必须有 error 事件：%r" % names
+        err = next(e for e in evs if e["event"] == "error")
+        assert err["job_id"] == jobs[1].id, "失败的应当是第 2 章：%r" % err
+        assert names[-1] == "done", "一章失败后整批必须继续收尾（末尾事件 %r）" % names[-1]
+        assert jobs[1].status == "failed" and jobs[0].status == "done"
+        assert jobs[1].last_error.startswith("重试后仍失败"), "失败原因必须落 job 行：%r" % jobs[1].last_error
+        assert jobs[1].last_error_code, "失败码必须落 job 行（列表里能看出为什么）"
+
+    def test_two_consecutive_failures_trip_the_circuit_breaker(self, monkeypatch):
+        """三章全坏：连续 2 章失败就熔断，第 3 章不许开跑，别把额度烧完。"""
+        evs, jobs, _calls = self._run_multi(monkeypatch, n_jobs=3, fail_from_call=1)
+        starts = [e for e in evs if e["event"] == "chapter_start"]
+        assert len(starts) == 2, "连续 2 章失败必须熔断，第 3 章不许开跑（实际 %d 次 chapter_start）" % len(starts)
+        paused = [e for e in evs if e["event"] == "paused"]
+        assert paused and "连续" in paused[0].get("reason", ""), "熔断必须发 paused 事件：%r" % paused
+        assert evs[-1]["event"] == "paused", "熔断即收尾（与质量门禁同款形状）"
