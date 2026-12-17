@@ -27,6 +27,7 @@ SSO Launch 协议 v1（固定契约，不得更改）：
   立即用 history.replaceState 清除 URL 中的 sso_token，避免残留历史记录。
 """
 
+import logging
 import time
 
 import httpx
@@ -43,6 +44,8 @@ from ..models import User
 from ..security import create_token
 
 router = APIRouter(prefix="/sso", tags=["sso"])
+
+logger = logging.getLogger("beidou.sso")
 
 # jti 一次性缓存：{jti: exp_unix}。仅进程内存（v1 单实例足够），
 # TTL 各自到 exp；每次使用前清理已过期项，避免误判复用并控制内存上限。
@@ -169,16 +172,22 @@ async def sso_launch(
     if not token:
         raise HTTPException(401, _INVALID_MSG)
 
-    # 3) 验签 + exp：v2（EdDSA/JWKS）优先，未配置或验签失败时回退 v1（HS256）
+    # 3) 验签 + exp：配置了 JWKS（v2）→ 只认 v2 验签；v2 失败（含 JWKS 拉取
+    #    网络故障）一律 401 fail-closed，绝不落 v1 共享密钥回退（审计
+    #    X-2a3e02b82b：否则持 v1 密钥的攻击者可伪造 HS256 票——v2 处
+    #    InvalidAlgorithmError 被吞后经 v1 通道冒充任意本地用户）。仅当
+    #    未配置 JWKS 且配置了共享密钥时才允许走 v1 验签（v1 票线格式不变）。
     payload = None
     if settings.tiangong_jwks_url:
         try:
             payload = _verify_v2(token)
-        except jwt.PyJWTError:
-            payload = None  # 落到 v1 回退；两端都失败才最终 401
-        except Exception:  # JWKS 网络故障等，同样回退
-            payload = None
-    if payload is None and settings.tiangong_sso_secret:
+        except jwt.PyJWTError as exc:  # 票本身无效（验签/exp/kid 等失败）
+            logger.warning("SSO v2 验签失败（无效票，401）：%s", exc)
+            raise HTTPException(401, _INVALID_MSG) from exc
+        except Exception as exc:  # noqa: BLE001  JWKS 网络故障等，同样 fail-closed
+            logger.warning("SSO JWKS 拉取/解析异常（fail-closed，401）：%s", exc)
+            raise HTTPException(401, _INVALID_MSG) from exc
+    elif settings.tiangong_sso_secret:
         try:
             payload = jwt.decode(token, settings.tiangong_sso_secret, algorithms=[_SSO_ALGORITHM])
         except jwt.PyJWTError:
