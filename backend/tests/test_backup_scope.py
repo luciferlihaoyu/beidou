@@ -127,8 +127,8 @@ async def _seed_two_users_and_backup(monkeypatch) -> tuple[bytes, dict]:
                     AiProject(id=52, user_id=2, seed_prompt=U2_SEED),
                     AiChapterJob(project_id=51),
                     AiChapterJob(project_id=52, last_error=U2_JOB),
-                    AiConfig(user_id=1, name="c1", api_key=U1_AI_KEY),
-                    AiConfig(user_id=2, name="c2", api_key=U2_AI_KEY),
+                    AIConfig(user_id=1, name="c1", api_key=U1_AI_KEY),
+                    AIConfig(user_id=2, name="c2", api_key=U2_AI_KEY),
                     IntegrationConfig(
                         user_id=1,
                         alist_url="https://alist.example.com",
