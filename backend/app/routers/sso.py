@@ -19,9 +19,12 @@ SSO Launch 协议 v1（固定契约，不得更改）：
 - 任何失败不建立登录态。
 
 取舍说明：
-- 本地用户自动建档：SSO 首次登录时若本地无对应 username 用户，自动创建
+- 本地用户自动建档：SSO 首次登录时若本地无对应账号，自动创建
   （password_hash 置不可验证占位符 "!"，verify_password 恒 False，杜绝
   密码登录）；role 仅在天宫声明 admin 时映射为 admin，其余一律 author。
+- 账号绑定以外部稳定标识 sub 为准（users.sso_sub，t2-sso-sub-binding）：
+  同 sub 复登直接命中；同 username 但 sub 不同 → 401（防撞名接管/串户）；
+  存量老用户（sso_sub 为空）首次 SSO 登录回填绑定。
 - 已存在用户不更新角色（v1 不做角色同步）。
 - token 经 URL query 传递是 302 无响应体下的最小衔接方案；前端拿到后应
   立即用 history.replaceState 清除 URL 中的 sso_token，避免残留历史记录。
@@ -126,31 +129,65 @@ def _cleanup_expired_jtis(now: int) -> None:
 
 
 async def _resolve_or_create_user(db: AsyncSession, payload: dict) -> User:
-    """按 username（缺省回退 sub）解析本地用户；不存在则自动建档（SSO 免密）。"""
-    sub = payload.get("sub")
+    """按外部稳定标识 sub 绑定本地用户；不存在则自动建档（SSO 免密）。
+
+    绑定规则（t2-sso-sub-binding，防撞名接管/串户）：
+    1. 先按 sso_sub == sub 查：命中即用（同外部身份复登）。
+    2. 未命中按 username 查：
+       - 已有账号且 sso_sub 非空且 ≠ 本次 sub → 401 拒绝（username 撞名但
+         属于另一外部身份，绝不允许共享本地账号）；
+       - 已有账号且 sso_sub 为空（存量老用户首次 SSO 登录）→ 回填
+         sso_sub 完成绑定后使用。
+    3. 两者皆无 → 建新号：sso_sub=sub；role 仅在建号时采信 payload（v1
+       不做角色同步，已存在用户不更新角色）。
+    """
+    sub = str(payload.get("sub")).strip()
     # 类型防御：username 可为任意 JSON 类型（如 int/None），统一转 str 后
     # 再规整，避免非字符串调用 .strip() 触发 AttributeError → 500。
     username = str(payload.get("username") or sub).strip()[:64]
-    result = await db.execute(select(User).where(User.username == username))
+
+    # 1) sub 精确命中（同外部身份复登）
+    result = await db.execute(select(User).where(User.sso_sub == sub))
     user = result.scalar_one_or_none()
     if user is not None:
         return user
+
+    # 2) username 命中：撞名判定 / 老用户回填绑定
+    result = await db.execute(select(User).where(User.username == username))
+    user = result.scalar_one_or_none()
+    if user is not None:
+        if user.sso_sub and user.sso_sub != sub:
+            # 同 username 但另一外部身份已绑定该账号 → 401（防串户）
+            raise HTTPException(401, _INVALID_MSG)
+        # sso_sub 为空（老用户首登）或恰好相等（并发窗口内已被回填）→ 绑定即用
+        user.sso_sub = sub
+        await db.commit()
+        return user
+
+    # 3) 建新号（sso_sub=sub，role 采信 payload，现状保留）
     role = "admin" if payload.get("role") == "admin" else "author"
     user = User(
         username=username,
         # 占位符：verify_password 拆分失败恒为 False，SSO 用户不能走密码登录
         password_hash="!",
         role=role,
+        sso_sub=sub,
     )
     db.add(user)
     try:
         await db.commit()
     except IntegrityError:
         # 并发首登竞态：同 username 已被其他请求先建（unique 约束）。
-        # 回退为直接查询该用户即可，不再 500。
+        # 按同样绑定规则回查：先 sub 再 username，撞名同样 401，不再 500。
         await db.rollback()
-        result = await db.execute(select(User).where(User.username == username))
+        result = await db.execute(select(User).where(User.sso_sub == sub))
         existing = result.scalar_one_or_none()
+        if existing is None:
+            result = await db.execute(select(User).where(User.username == username))
+            existing = result.scalar_one_or_none()
+            if existing is not None and existing.sso_sub and existing.sso_sub != sub:
+                # 竞态窗口内 username 被另一外部身份绑定/建走 → 401（防串户）
+                raise HTTPException(401, _INVALID_MSG)
         if existing is None:
             # 防御兜底：IntegrityError 只可能来自 username 冲突，此处理论不可达。
             raise HTTPException(500, "SSO 登录态建立失败，请重试")

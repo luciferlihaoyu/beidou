@@ -129,6 +129,9 @@ async def init_db():
         await _ensure_column(conn, "library_items", "xj_doc_updated_at", "VARCHAR(40) NOT NULL DEFAULT ''")
         await _ensure_column(conn, "library_items", "xj_local_dirty", "BOOLEAN NOT NULL DEFAULT 0")
         await _ensure_column(conn, "library_items", "xj_conflict", "BOOLEAN NOT NULL DEFAULT 0")
+        # t2-sso-sub-binding：SSO 外部身份稳定绑定。存量 users 补可空 sso_sub
+        # （全 NULL = 老用户待首登回填）；新库由 create_all 直接带列。
+        await _ensure_column(conn, "users", "sso_sub", "VARCHAR(64)")
 
     await _migrate()
 
