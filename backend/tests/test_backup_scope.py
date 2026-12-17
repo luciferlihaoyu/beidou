@@ -33,7 +33,7 @@ import app.routers.integrations as integ
 from app.db import Base
 from app.models import (
     AiChapterJob,
-    AiConfig,
+    AIConfig,  # 注意：models.py 里是大写 AI（与 AiProject/AiChapterJob 的 Ai 前缀不一致）
     AiProject,
     Chapter,
     ChapterSnapshot,
