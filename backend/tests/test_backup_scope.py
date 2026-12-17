@@ -13,10 +13,15 @@
 走完整 backup_to_alist → _do_backup 链路）；测试库为独立临时 SQLite 文件，
 schema 用 app.models 的真实 Base.metadata 建。
 
+异步执行循仓库既有惯例（test_sso_binding.py 4a1fe42 同款）：测试函数保持
+同步、协程经 ``asyncio.run()`` 包裹——**不依赖 pytest_asyncio**（beidou 运行
+镜像未装该包，裸 async def test_ 收集即被跳过）。
+
 ⚠️ 本机（凌霄容器）无 fastapi/sqlalchemy/pytest 依赖，本文件**留待 beidou
-镜像内验证**（backend/requirements-dev.txt 已含 pytest-asyncio）。
+镜像内验证**（conftest.py 环境准备已就绪，单文件 pytest 即可跑）。
 """
 
+import asyncio
 import io
 import json
 import os
@@ -164,10 +169,13 @@ async def _seed_two_users_and_backup(monkeypatch) -> tuple[bytes, dict]:
         tmp.cleanup()
 
 
-@pytest.mark.asyncio
-async def test_backup_zip_contains_only_own_rows(monkeypatch):
+def _run(coro):
+    return asyncio.run(coro)
+
+
+def test_backup_zip_contains_only_own_rows(monkeypatch):
     """两用户场景：user1 的备份只含 user1 的数据行，user2 的行与凭据一概不在。"""
-    blob, _ = await _seed_two_users_and_backup(monkeypatch)
+    blob, _ = _run(_seed_two_users_and_backup(monkeypatch))
 
     # 字节层扫描：所有 user2 标记串（正文/快照/种子/任务/凭据/公共库/废纸篓）不得出现
     for mark in (
@@ -202,9 +210,8 @@ async def test_backup_zip_contains_only_own_rows(monkeypatch):
     assert _rows(blob, "SELECT id FROM users") == [(1,)]
 
 
-@pytest.mark.asyncio
-async def test_backup_excludes_own_credentials_too(monkeypatch):
+def test_backup_excludes_own_credentials_too(monkeypatch):
     """本人明文第三方凭据也不进产物（审计口径：凭据一概排除，恢复后重填）。"""
-    blob, _ = await _seed_two_users_and_backup(monkeypatch)
+    blob, _ = _run(_seed_two_users_and_backup(monkeypatch))
     for mark in (U1_ALIST_PASS, U1_XJ_KEY, U1_AI_KEY):
         assert mark.encode("utf-8") not in blob, f"第三方凭据泄漏进备份产物：{mark}"
