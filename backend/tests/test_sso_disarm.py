@@ -22,6 +22,7 @@
 单文件即可跑）。
 """
 
+import asyncio
 import logging
 import time
 import uuid
@@ -42,7 +43,25 @@ _V1_SECRET = "test-sso-disarm-v1-secret-0123456789abcdef"
 
 @pytest.fixture(autouse=True)
 def _isolate_sso_state():
-    """隔离模块级一次性缓存与 JWKS 公钥缓存，杜绝用例间串台。"""
+    """隔离模块级 jti/JWKS 缓存 + 每用例建表/清表（照抄 test_u0a 夹具惯例）。
+
+    🔴 TestClient 不进 with 块 → lifespan 不跑 → 无人 create_all；反向对照的
+    302 路径会真走 _resolve_or_create_user 建号，表不存在即 500（镜像复验实证）。
+    401 用例在验签段就被拒碰不到 DB，但统一建表/清表让三用例世界一致。
+    """
+    from app.db import Base, SessionLocal, engine
+
+    async def _prepare():
+        from sqlalchemy import delete
+
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with SessionLocal() as db:
+            for table in reversed(Base.metadata.sorted_tables):
+                await db.execute(delete(table))
+            await db.commit()
+
+    asyncio.run(_prepare())
     sso._USED_JTIS.clear()
     sso._JWK_CACHE.clear()
     yield
