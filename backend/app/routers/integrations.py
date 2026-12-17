@@ -214,10 +214,8 @@ async def _collect_user_rows(db: AsyncSession, user_id: int) -> dict[str, list[d
         result = await db.execute(select(model).where(model.user_id == user_id))
         rows[model.__tablename__] = [_orm_row_dict(o) for o in result.scalars().all()]
 
-    # 经 novel_id 归属的表（novel 属于本人）
-    novel_ids = [
-        n.id for n in (await db.execute(select(Novel.id).where(Novel.user_id == user_id))).scalars().all()
-    ]
+    # 经 novel_id 归属的表（novel 属于本人）——select(列) 的 scalars() 已是 int 标量，直接收集
+    novel_ids = (await db.execute(select(Novel.id).where(Novel.user_id == user_id))).scalars().all()
     for model in (
         Volume,
         Chapter,
