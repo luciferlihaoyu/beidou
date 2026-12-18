@@ -144,11 +144,14 @@ class TestStreamAccumulationBudget:
             saved.append(text)
 
         async def run():
-            frames = []
-            async for frame in ai_mod._stream_openai(
+            # 生产真实形状：_stream_openai 是普通 async 函数，await 后返回
+            # sse_streaming(generate()) 即 StreamingResponse；路由层把它交给
+            # Starlette，由框架消费 body_iterator。测试同形状：await → 迭代
+            # body_iterator（就是 generate()，逐帧吐 data: ... 字符串）。
+            resp = await ai_mod._stream_openai(
                 config, [{"role": "user", "content": "写点什么"}], on_complete=on_complete
-            ):
-                frames.append(frame)
+            )
+            frames = [str(frame) async for frame in resp.body_iterator]
             return frames
 
         _install_stream_stub(monkeypatch, [(200, SSE_CT, _sse(*deltas))])
@@ -263,25 +266,34 @@ class TestFinalizeAndBookSpecCaps:
         assert ei2.value.status_code == 502  # AI 输出语境 → 502
 
     def test_book_spec_draft_endpoint_rejects_huge_spec(self, monkeypatch):
-        """草案保存端点（直呼路由函数）：巨型 dict 不许序列化入库，正常草案照常。"""
+        """草案保存端点（直呼路由函数）：巨型 dict 不许序列化入库，正常草案照常。
+
+        生产形状：端点返回的是响应 dict（{"ok": True, ...}），落库对象要从
+        _get_project 打桩处捕获；落库值必须是 JSON **字符串**（三处口径一致）。
+        """
         from app.routers import ai_factory as factory_mod
 
+        holder: list = []
+
         async def fake_get_project(project_id, user, db):
-            return SimpleNamespace(id=project_id, status="draft", genre="", kb_query="", book_spec_json="")
+            p = SimpleNamespace(id=project_id, status="draft", genre="", kb_query="", book_spec_json="")
+            holder.append(p)
+            return p
 
         class _FakeDb:
             async def commit(self):
                 return None
 
         async def call(spec):
-            p = await factory_mod.save_book_spec_draft(
+            return await factory_mod.save_book_spec_draft(
                 1, factory_mod.BookSpecDraftIn(book_spec=spec), SimpleNamespace(id=1), _FakeDb()
             )
-            return p
 
         monkeypatch.setattr(factory_mod, "_get_project", fake_get_project)
-        p = asyncio.run(call({"genre": "玄幻"}))
-        assert "玄幻" in p.book_spec_json, "正常草案照常落库"
+        resp = asyncio.run(call({"genre": "玄幻"}))
+        assert resp.get("ok") is True
+        saved = holder[0].book_spec_json
+        assert isinstance(saved, str) and "玄幻" in saved, "正常草案照常落库，且落库为 JSON 字符串"
         with pytest.raises(HTTPException) as ei:
             asyncio.run(call({"premise": "长" * (_BOOK_SPEC_CAP + 1)}))
         assert ei.value.status_code == 400
