@@ -2,9 +2,10 @@
 
 - r1 数据面：IntegrationConfig 四项（xj_sync_enabled / xj_sync_folders /
   xj_sync_interval_min / xj_sync_last_at）+ LibraryItem 四项（xj_doc_id /
-  xj_doc_updated_at / xj_local_dirty / xj_conflict）。夹具走
+  xj_doc_updated_at / xj_local_dirty / xj_conflict）；t4-xjsync-owner 另加第五项
+  xj_owner_user_id（属主校验专测见 test_xj_sync_ownership.py）。夹具走
   ``Base.metadata.create_all``（新库口径），迁移存量库的口径另由
-  ``db._ensure_column`` 八行负责（幂等自验见临时脚本，不入仓库）。
+  ``db._ensure_column`` 逐行负责（批D 八行 + t4 属主一行，幂等自验见临时脚本，不入仓库）。
 - r2 入方向引擎：``sync_from_xuanji`` —— getTree → 白名单文件夹过滤（硬排除
   「北斗小说资料」）→ 按 xj_doc_id 建本地映射 → 纯函数 ``_diff_in`` 分流
   （new / overwrite / protect / conflict）→ 落库镜像 + 镜像目录同名复用。
@@ -164,7 +165,14 @@ async def _make_config(sl: async_sessionmaker, username: str | None = None, **kw
 
 
 async def _make_item(sl: async_sessionmaker, **kw) -> LibraryItem:
-    """造一条本地同步条目（默认 source=xuanji、干净、基线为 10-01）。"""
+    """造一条本地同步条目（默认 source=xuanji、干净、基线为 10-01）。
+
+    t4-xjsync-owner：属主默认取夹具里的第一个用户（与 ``_make_config`` 的默认用户同一人）。
+    生产里属主由入站镜像创建时写入；若这里留 NULL，属主校验会（按设计 fail-closed）拒绝
+    回写，这些用例验的是回写本身，故夹具必须给出属主——**断言一条都没放宽**。
+    """
+    async with sl() as db:
+        owner = (await db.execute(select(User).limit(1))).scalars().first()
     fields = {
         "novel_id": None,
         "folder_id": None,
@@ -174,6 +182,7 @@ async def _make_item(sl: async_sessionmaker, **kw) -> LibraryItem:
         "source": "xuanji",
         "xj_doc_id": "101",
         "xj_doc_updated_at": _to_iso(1),
+        "xj_owner_user_id": owner.id if owner is not None else None,
     }
     fields.update(kw)
     async with sl() as db:
@@ -201,7 +210,8 @@ async def _folders(sl: async_sessionmaker) -> list[LibraryFolder]:
 
 @pytest.mark.asyncio
 async def test_r1_model_defaults(sl):
-    """r1：两表八列齐备，默认值为 enabled=False / folders="" / interval=10 / last_at="" / 条目四列空。"""
+    """r1：两表九列齐备（批D 八列 + t4 属主一列），默认值为 enabled=False / folders="" /
+    interval=10 / last_at="" / 条目四列空 / 属主 NULL。"""
     async with sl() as db:
         user = User(username="xj-defaults", password_hash="x")
         db.add(user)
@@ -220,6 +230,7 @@ async def test_r1_model_defaults(sl):
         "",
     )
     assert (item.xj_doc_id, item.xj_doc_updated_at, item.xj_local_dirty, item.xj_conflict) == ("", "", False, False)
+    assert item.xj_owner_user_id is None, "t4-xjsync-owner：属主未写入时默认 NULL（fail-closed，待入站认领）"
     assert cfg.xj_sync_folders is not None and item.xj_doc_id is not None  # 非 NULL 列（迁移口径一致）
 
 

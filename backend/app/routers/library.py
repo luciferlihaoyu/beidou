@@ -250,13 +250,25 @@ async def update_item(
         setattr(item, key, value)
 
     if str(item.xj_doc_id or "").strip() and content_changed:
-        item.xj_local_dirty = True
-        config = await _xj_sync_config(user, db)
-        if config is not None and config.xj_sync_enabled:
-            # 后台任务自建 session（仿 t3 定稿钩子），失败静默——绝不拖慢/搞崩这次保存
-            from ..xj_sync import push_after_save
+        # t4-xjsync-owner（F-1d8ad008c3）：共享镜像条目只认属主编辑。同租户其他人的
+        # 本地改动照常保存（公共库共享），但绝不置 dirty、不排回写——否则保存钩子会
+        # 拿编辑者自己的配置把别人的镜像正文推到配置属主的璇玑知识库。
+        owner_id = item.xj_owner_user_id
+        if owner_id is None or int(owner_id) != int(user.id):
+            logger.info(
+                "镜像条目 %s 的正文被非属主用户 %s 修改：不置 dirty、不排回写（属主=%r）",
+                item.id,
+                user.id,
+                owner_id,
+            )
+        else:
+            item.xj_local_dirty = True
+            config = await _xj_sync_config(user, db)
+            if config is not None and config.xj_sync_enabled:
+                # 后台任务自建 session（仿 t3 定稿钩子），失败静默——绝不拖慢/搞崩这次保存
+                from ..xj_sync import push_after_save
 
-            background_tasks.add_task(push_after_save, item.id, user.id)
+                background_tasks.add_task(push_after_save, item.id, user.id)
 
     await db.commit()
     await db.refresh(item)
@@ -327,6 +339,17 @@ async def resolve_item(
             item.xj_conflict,
         )
         raise HTTPException(400, "该条目不是「待裁决的同步冲突」条目")
+    # t4-xjsync-owner：裁决也是出方向入口（keep_local 会用**当前用户**的配置强推），
+    # 与保存钩子同口径——只有锚点属主本人能裁，且属主 NULL（历史存量）一律拒。
+    owner_id = item.xj_owner_user_id
+    if owner_id is None or int(owner_id) != int(user.id):
+        logger.warning(
+            "璇玑冲突裁决被拒（条目 %s）：用户 %s 不是锚点属主 %r",
+            item_id,
+            user.id,
+            owner_id,
+        )
+        raise HTTPException(403, "只有该镜像条目的属主可以裁决同步冲突")
 
     config = await _xj_sync_config(user, db)
     if config is None or not config.xuanji_url:
