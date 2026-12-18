@@ -223,7 +223,16 @@ async def _chat_text(
                     if resp.status_code != 200:
                         if 400 <= resp.status_code < 500 and send_stream_options:
                             continue  # 大概率是网关不认 stream_options：去掉重试一次
-                        raise HTTPException(502, f"AI 接口返回 {resp.status_code}")
+                        # SSRF 审计（F-949fb92f63）：归因与展示分家——内部归因照旧读
+                        # body（nightly 的 job.last_error_code 靠它分类），异常文案只带
+                        # 状态码+分类码，绝不回显 body 片段。
+                        try:
+                            excerpt = (await resp.aread()).decode(errors="ignore")[:500]
+                        except httpx.HTTPError:
+                            excerpt = ""
+                        info = classify_failure(f"{resp.status_code} {excerpt}")
+                        suffix = f"（分类 {info.code}）" if info.code != "unknown" else ""
+                        raise HTTPException(502, f"AI 接口返回 {resp.status_code}{suffix}")
                     content_type = (resp.headers.get("content-type") or "").lower()
                     if "text/event-stream" not in content_type:
                         # 必须的兜底：网关忽略 stream 参数直接回 JSON → 原解析分支。

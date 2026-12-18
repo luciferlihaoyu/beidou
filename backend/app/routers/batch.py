@@ -314,8 +314,16 @@ async def batch_run(
                             ) as client:
                                 async with client.stream("POST", url, json=payload, headers=headers) as resp:
                                     if resp.status_code != 200:
-                                        # SSRF 审计（X-31d2229198 同源）：不回显上游 body，只报状态码
-                                        await queue.put(("fatal", f"AI 接口返回 {resp.status_code}"))
+                                        # SSRF 审计（X-31d2229198 同源）：归因与展示分家——
+                                        # 内部错误归因照旧读 body（quota/限流靠它分类），
+                                        # 客户端文本只带状态码+分类码，绝不回显 body 片段。
+                                        try:
+                                            excerpt = (await resp.aread()).decode(errors="ignore")[:500]
+                                        except _httpx.HTTPError:
+                                            excerpt = ""
+                                        info = classify_failure(f"{resp.status_code} {excerpt}")
+                                        suffix = f"（分类 {info.code}）" if info.code != "unknown" else ""
+                                        await queue.put(("fatal", f"AI 接口返回 {resp.status_code}{suffix}"))
                                         return
                                     async for line in resp.aiter_lines():
                                         await queue.put(("line", line))

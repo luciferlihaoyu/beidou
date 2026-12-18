@@ -236,6 +236,8 @@ async def _stream_openai(
             投递与「静默期补心跳」由 app/sse.paced_upstream 统一驱动（batch 也用它），
             本函数只负责把上游的字节搬进队列。
             """
+            from ..failure_kinds import classify_failure
+
             try:
                 async with httpx.AsyncClient(
                     timeout=llm_timeouts.openai_timeout(llm_timeouts.stream_read_seconds()),
@@ -245,8 +247,11 @@ async def _stream_openai(
                     for _attempt in range(2):
                         async with client.stream("POST", url, json=request_payload, headers=headers) as resp:
                             if resp.status_code != 200:
-                                # SSRF 审计（F-edba194892 同源）：错误文案只带状态码，
-                                # 不回显上游响应体（此前 body[:300] 会被透给前端）。
+                                # SSRF 审计（F-edba194892 同源）：归因与展示分家——
+                                # 内部错误归因照旧读 body（quota/限流/超时靠它分类，
+                                # 回归教训：把 body 从 classify_failure 输入里切断会让
+                                # job.last_error_code 退化成 unknown）；客户端文本只带
+                                # 状态码+分类码，绝不回显 body 片段。
                                 if 400 <= resp.status_code < 500 and (
                                     "stream_options" in request_payload or "reasoning_effort" in request_payload
                                 ):
@@ -256,7 +261,13 @@ async def _stream_openai(
                                     request_payload.pop("stream_options", None)
                                     request_payload.pop("reasoning_effort", None)
                                     continue
-                                await queue.put(("fatal", f"AI 接口返回 {resp.status_code}"))
+                                try:
+                                    excerpt = (await resp.aread()).decode(errors="ignore")[:500]
+                                except httpx.HTTPError:
+                                    excerpt = ""
+                                info = classify_failure(f"{resp.status_code} {excerpt}")
+                                suffix = f"（分类 {info.code}）" if info.code != "unknown" else ""
+                                await queue.put(("fatal", f"AI 接口返回 {resp.status_code}{suffix}"))
                                 return
                             async for line in resp.aiter_lines():
                                 await queue.put(("line", line))
