@@ -30,6 +30,7 @@ import {
   type OrganizeSuggestion,
 } from "@/lib/api";
 import { relTime } from "@/lib/utils";
+import { renderSnippet } from "@/lib/snippet";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -687,11 +688,10 @@ export default function Library({ novelId }: { novelId?: number }) {
                         ))}
                     </div>
                     {item.snippet ? (
-                      /* B2 FTS 命中摘要：snippet 来自服务端 snippet()，只含 <mark> 标签 */
-                      <div
-                        className="mt-0.5 line-clamp-2 text-xs text-muted-foreground [&_mark]:bg-primary/20 [&_mark]:text-primary"
-                        dangerouslySetInnerHTML={{ __html: item.snippet }}
-                      />
+                      /* B2 FTS 命中摘要：后端已转义正文、只留 <mark> 标记；按段渲染 React 节点 */
+                      <div className="mt-0.5 line-clamp-2 text-xs text-muted-foreground [&_mark]:bg-primary/20 [&_mark]:text-primary">
+                        {renderSnippet(item.snippet)}
+                      </div>
                     ) : (
                       <div className="mt-0.5 line-clamp-1 text-xs text-muted-foreground">
                         {item.summary || item.content.slice(0, 40) || "（空）"}

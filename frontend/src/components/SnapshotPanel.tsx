@@ -16,8 +16,8 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
-/** 详情端结构 = 列表端 + content */
-type Detail = Snapshot & { content: string };
+/** 详情端结构 = 列表端 + content + 后端派生的纯文本 content_text */
+type Detail = Snapshot & { content: string; content_text: string };
 type RestoreResult = { ok: boolean; pre_rollback_id: number; restored_snapshot: Detail };
 type DiffResult = { html: string };
 
@@ -176,8 +176,9 @@ export default function SnapshotPanel({
   return (
     <>
       {/* diff 表格样式：作用域限定在 .diff-view，不污染全局。
-          内容来自后端 difflib.HtmlDiff 对章节纯文本的对比，
-          文中仅含 <table>/<td>/span.diff_*，无脚本节点。 */}
+          diffHtml 来自后端 difflib.HtmlDiff：其 _format_line 对每行文本先做
+          & < > 转义再拼 <table>/<td>，章节原文无法变成标签/脚本，故这里保留
+          dangerouslySetInnerHTML（此判断仅针对内部生成的 diff，不适用于快照原文）。 */}
       <style>{`
         .diff-view table.diff { border-collapse: collapse; width: 100%; }
         .diff-view td { padding: 2px 6px; vertical-align: top; font-size: 12px; line-height: 1.6; }
@@ -354,11 +355,11 @@ export default function SnapshotPanel({
                         {detail.word_count.toLocaleString()} 字
                       </span>
                     </div>
-                    {/* 详情渲染同 diff：内容来自后端 difflib 之外的纯章节 HTML，无脚本。 */}
-                    <div
-                      className="prose prose-sm max-w-none rounded-md border border-border bg-card p-4"
-                      dangerouslySetInnerHTML={{ __html: detail.content }}
-                    />
+                    {/* 只读预览用后端已存的纯文本 content_text 渲染（React 文本节点自动转义），
+                        不再注入章节原始 HTML —— 存储内容可能含 <img onerror=...> 等任意标记。 */}
+                    <div className="prose prose-sm max-w-none whitespace-pre-wrap break-words rounded-md border border-border bg-card p-4">
+                      {detail.content_text}
+                    </div>
                   </div>
                 </ScrollArea>
               ) : (
