@@ -277,7 +277,9 @@ class _NoOutboundHttpx:
         self.TimeoutException = httpx.TimeoutException
 
 
-def _client() -> TestClient:
+def _api_client() -> TestClient:
+    """路由级 TestClient（与上面 guarded_request 用的 httpx `_client` 是两回事——
+    历史上两者同名遮蔽过一次，导致 4 个用例 TypeError，已改名区分）。"""
     return TestClient(app, raise_server_exceptions=False)
 
 
@@ -287,7 +289,7 @@ def test_test_connection_rejects_loopback_and_makes_no_upstream_call(monkeypatch
 
     guard_httpx = _NoOutboundHttpx()
     monkeypatch.setattr(ai_router, "httpx", guard_httpx)
-    resp = _client().post(
+    resp = _api_client().post(
         "/api/ai/test",
         json={"base_url": "http://127.0.0.1:8000/v1", "api_key": "sk-x", "model": "m"},
         headers=_user_and_token(),
@@ -306,7 +308,7 @@ def test_test_connection_rejects_hostname_resolving_to_private(monkeypatch):
     _dns(monkeypatch, "10.1.2.3")
     guard_httpx = _NoOutboundHttpx()
     monkeypatch.setattr(ai_router, "httpx", guard_httpx)
-    resp = _client().post(
+    resp = _api_client().post(
         "/api/ai/test",
         json={"base_url": "https://looks-fine.example/v1", "api_key": "sk-x", "model": "m"},
         headers=_user_and_token(),
@@ -320,7 +322,7 @@ def test_create_config_rejects_metadata_ip(monkeypatch):
     """保存入口（POST /api/ai/configs）拒绝元数据地址——不让危险 URL 进库。"""
     guard_httpx = _NoOutboundHttpx()
     monkeypatch.setattr("app.routers.ai.httpx", guard_httpx)
-    resp = _client().post(
+    resp = _api_client().post(
         "/api/ai/configs",
         json={"name": "探针", "base_url": "http://169.254.169.254/", "api_key": "k"},
         headers=_user_and_token(),
@@ -333,7 +335,7 @@ def test_create_config_rejects_metadata_ip(monkeypatch):
 def test_create_config_accepts_public_base_url(monkeypatch):
     """反向对照：公网 base_url 照常保存成功（守卫只拦非公网，不误伤正常用户）。"""
     _dns(monkeypatch, "93.184.216.34")
-    resp = _client().post(
+    resp = _api_client().post(
         "/api/ai/configs",
         json={"name": "正常配置", "base_url": "https://good.example", "api_key": "k"},
         headers=_user_and_token(),
@@ -363,7 +365,7 @@ def test_update_config_rejects_private_base_url(monkeypatch):
     cfg_id = asyncio.run(_seed())
     guard_httpx = _NoOutboundHttpx()
     monkeypatch.setattr("app.routers.ai.httpx", guard_httpx)
-    resp = _client().put(
+    resp = _api_client().put(
         f"/api/ai/configs/{cfg_id}",
         json={"name": "改坏", "base_url": "http://192.168.0.1/", "api_key": "k"},
         headers=headers,  # 复用同一探针用户的头（再调一次会多建一个用户，归属校验就 404 了）
@@ -377,7 +379,7 @@ def test_save_integration_rejects_alist_loopback(monkeypatch):
     """保存集成入口（PUT /api/integrations）拒绝环回 AList 地址（审计 F-04dff08c15）。"""
     guard_httpx = _NoOutboundHttpx()
     monkeypatch.setattr("app.routers.integrations.httpx", guard_httpx)
-    resp = _client().put(
+    resp = _api_client().put(
         "/api/integrations",
         json={"alist_url": "http://127.0.0.1:5244", "alist_username": "u", "alist_password": "p"},
         headers=_user_and_token(),
@@ -391,7 +393,7 @@ def test_save_integration_rejects_xuanji_private(monkeypatch):
     """璇玑地址同样在保存入口被拒（私网 C 类）。"""
     guard_httpx = _NoOutboundHttpx()
     monkeypatch.setattr("app.routers.integrations.httpx", guard_httpx)
-    resp = _client().put(
+    resp = _api_client().put(
         "/api/integrations",
         json={"xuanji_url": "http://192.168.10.20:8080"},
         headers=_user_and_token(),
@@ -403,15 +405,16 @@ def test_save_integration_rejects_xuanji_private(monkeypatch):
 def test_save_integration_accepts_public_urls(monkeypatch):
     """反向对照：公网 AList/璇玑地址照常保存（清空字段也不校验，保持「留空=停用」语义）。"""
     _dns(monkeypatch, "93.184.216.34")
-    client = _client()
+    client = _api_client()
+    headers = _user_and_token()  # 只建一次：重复建号会撞 users.username 唯一约束
     resp = client.put(
         "/api/integrations",
         json={"alist_url": "https://alist.good.example", "xuanji_url": "https://xj.good.example"},
-        headers=_user_and_token(),
+        headers=headers,
     )
     assert resp.status_code == 200, resp.text
     # 留空 = 清空/停用，不该被守卫拦下
-    resp = client.put("/api/integrations", json={"alist_url": "", "xuanji_url": ""}, headers=_user_and_token())
+    resp = client.put("/api/integrations", json={"alist_url": "", "xuanji_url": ""}, headers=headers)
     assert resp.status_code == 200, resp.text
 
 
