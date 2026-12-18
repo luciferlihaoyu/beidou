@@ -20,6 +20,7 @@ from collections.abc import AsyncIterable, Iterable
 from fastapi.responses import StreamingResponse
 
 __all__ = [
+    "PACED_QUEUE_MAX_LINES",
     "SSE_HEADERS",
     "SSE_MEDIA_TYPE",
     "paced_await",
@@ -29,6 +30,13 @@ __all__ = [
 ]
 
 SSE_MEDIA_TYPE = "text/event-stream"
+
+#: paced_upstream 内部队列的行数上限（尺寸审计 F-b0776c9534）。
+#: 无界队列会把失控/恶意上游吐出的行全部堆在内存里；有界 + ``await put`` 在
+#: 队满时阻塞，把背压沿 httpx 一路传导回上游 TCP——客户端读多快、上游才能
+#: 推多快。正常 SSE 每帧一行，消费端只是搬帧转发，1024 行的缓冲远超实际
+#: 需要的削峰深度，不会拖慢正常回复。
+PACED_QUEUE_MAX_LINES = 1024
 
 #: 抗缓冲 / 抗缓存头（值不要改：nginx 只认 "no"，大小写敏感的客户端按字面匹配）
 SSE_HEADERS: dict[str, str] = {
@@ -66,7 +74,7 @@ async def paced_upstream(pump, *, keepalive: float | None = None):
 
     from . import llm_timeouts
 
-    queue: asyncio.Queue = asyncio.Queue()
+    queue: asyncio.Queue = asyncio.Queue(maxsize=PACED_QUEUE_MAX_LINES)  # 有界：背压传导回上游（见 PACED_QUEUE_MAX_LINES）
     task = asyncio.create_task(pump(queue))
     gap = llm_timeouts.keepalive_seconds(keepalive)
     try:

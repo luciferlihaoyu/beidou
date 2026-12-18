@@ -24,6 +24,18 @@ logger = logging.getLogger("beidou.library")
 
 UPLOAD_MAX_SIZE = 20 * 1024 * 1024  # 单个文件 20MB
 
+# 尺寸审计（F-57b80c1beb）：单请求文件数上限。文件数不设界时，一次 multipart
+# 可以让解析 + 入库 + FTS 同步串成无界长事务，把请求和共享库一起拖住。
+UPLOAD_MAX_FILES = 10
+
+# 尺寸审计（F-bcd6ddb1c3）：docx 解压 word/document.xml 的膨胀上限。docx 是
+# zip：20MB 的压缩包理论上能自解压出几十 GB（zip bomb）。正常一本书的
+# document.xml 远低于 100MB，超限即拒。双保险 = central directory 声明值预检
+# （file_size 可伪造，但声明超限的连一个字节都不解压）+ 分块读取累计计数兜底。
+DOCX_XML_MAX_BYTES = 100 * 1024 * 1024
+#: 流式分块读取的步长（上传体与 zip 条目共用）
+_READ_CHUNK_BYTES = 1024 * 1024
+
 
 # ---------- 作用域校验 ----------
 
@@ -483,8 +495,28 @@ def _extract_docx(data: bytes) -> str:
     from xml.etree import ElementTree
 
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
-        xml = zf.read("word/document.xml")
-    root = ElementTree.fromstring(xml)
+        # 尺寸审计（F-bcd6ddb1c3）双保险①：解压前按 central directory 声明值预检。
+        # compress_size 天然受 20MB 上传上限约束，膨胀风险全在解压后的 file_size。
+        info = zf.getinfo("word/document.xml")
+        if info.file_size > DOCX_XML_MAX_BYTES:
+            raise HTTPException(
+                400, f"docx 正文解压后 {info.file_size} 字节，超过 {DOCX_XML_MAX_BYTES} 字节上限"
+            )
+        # 双保险②：分块读取 + 累计计数兜底——不押在「解压产出 ≤ 声明值」的假设上
+        # （Python zipfile 实测会按声明值截断解压流并校 CRC，但本防线不依赖该行为；
+        # 解压源一旦吐超即中止，内存封顶在 DOCX_XML_MAX_BYTES + 一个分块）。
+        buf = bytearray()
+        with zf.open("word/document.xml") as fh:
+            while True:
+                chunk = fh.read(_READ_CHUNK_BYTES)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if len(buf) > DOCX_XML_MAX_BYTES:
+                    raise HTTPException(
+                        400, f"docx 正文解压后超过 {DOCX_XML_MAX_BYTES} 字节上限，已中止解析"
+                    )
+    root = ElementTree.fromstring(bytes(buf))
     ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
     paragraphs = []
     for para in root.iter(ns + "p"):
@@ -527,11 +559,25 @@ async def upload_files(
         folder = await db.get(LibraryFolder, folder_id)
         if folder is None or folder.novel_id != novel_id:
             raise HTTPException(400, "目录不存在")
+    # 尺寸审计（F-57b80c1beb）：文件数先设上限，再逐个流式处理。
+    if len(files) > UPLOAD_MAX_FILES:
+        raise HTTPException(400, f"单次最多上传 {UPLOAD_MAX_FILES} 个文件")
     created = []
     for file in files:
-        data = await file.read()
-        if len(data) > UPLOAD_MAX_SIZE:
-            raise HTTPException(400, f"文件 {file.filename} 超过 20MB 限制")
+        # 尺寸审计（F-57b80c1beb）：分块流式读取 + 累计计数，累计一超 20MB 立即
+        # 中止——不再「先把整个文件读进内存再看大小」（超大请求体在读取阶段就
+        # 被拒，内存占用封顶在 20MB + 一个分块）。
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = await file.read(_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > UPLOAD_MAX_SIZE:
+                raise HTTPException(400, f"文件 {file.filename} 超过 20MB 限制")
+            chunks.append(chunk)
+        data = b"".join(chunks)
         content = extract_text(file.filename or "untitled.txt", data).strip()
         title = (file.filename or "未命名").rsplit(".", 1)[0][:200]
         item = LibraryItem(

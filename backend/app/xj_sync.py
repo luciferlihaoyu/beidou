@@ -47,6 +47,18 @@ XJ_EXCLUDED_FOLDER = "北斗小说资料"
 #: 镜像条目标签（区别于手动/导入条目，也便于资料库筛选）
 XJ_SYNC_TAG = "璇玑同步"
 
+# 尺寸审计（F-3efdb7ad77）：入站镜像的入库预算。一轮同步在全局锁内「拉全文 →
+# 改库」，无界内容/无界篇数会把锁持有时长与共享库体量一起拖爆：
+#: 单篇正文截断上限（字符）。璇玑知识文档正常几千字；50 万字符覆盖最长的
+#: 调研长文仍绰绰有余，超限截断并在日志说明（截断是保守侧，原文仍在璇玑）。
+XJ_SYNC_MAX_CONTENT_CHARS = 500_000
+#: 单轮最多拉取全文的文档数。超出部分本轮不动——基线未刷新，下一轮依旧落入
+#: new/overwrite 分流，天然续传；避免首轮接入大库时长时间持全局锁。
+XJ_SYNC_MAX_DOCS_PER_ROUND = 50
+#: 基线字符串上限（字符）。ISO 形态约 30 字符；防畸形 updatedAt（超长数字串等）
+#: 被原样入库。
+XJ_SYNC_MAX_BASELINE_CHARS = 64
+
 #: 纯数字时间戳（int/float/数字串）——按 epoch 毫秒折算，见 ``_norm_ts``
 _NUMERIC_TS_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 
@@ -232,6 +244,40 @@ def _select_tree_docs(tree: dict, whitelist: set[str]) -> tuple[list[dict], list
 # ---------- IO 辅助 ----------
 
 
+def _clamp_inbound_content(text, *, doc_id) -> str:
+    """入站正文截断（尺寸审计 F-3efdb7ad77）：超上限截断并 warning 说明。
+
+    截断是保守侧：原文仍在璇玑，本地镜像只是不再整存无界内容。
+    """
+    raw = text or ""
+    if len(raw) <= XJ_SYNC_MAX_CONTENT_CHARS:
+        return raw
+    logger.warning(
+        "入站镜像正文超限截断：文档 %s 共 %d 字，截到 %d 字（上限防无界入库，原文保留在璇玑）",
+        doc_id,
+        len(raw),
+        XJ_SYNC_MAX_CONTENT_CHARS,
+    )
+    return raw[:XJ_SYNC_MAX_CONTENT_CHARS]
+
+
+def _clamp_baseline(value) -> str:
+    """入站基线截断（尺寸审计 F-3efdb7ad77）：畸形超长 updatedAt 不整串入库。
+
+    正常 ISO 形态 ~30 字符；超限只可能是上游返回了畸形值，截断 + 日志说明
+    （截断后的串不再可比较，等价于「基线失效」，下一轮按变更处理，宁可多对账一次）。
+    """
+    baseline = _norm_ts(value)
+    if len(baseline) <= XJ_SYNC_MAX_BASELINE_CHARS:
+        return baseline
+    logger.warning(
+        "入站镜像基线超长截断：%d 字符 → %d 字符（畸形 updatedAt，截断后下轮按变更重对账）",
+        len(baseline),
+        XJ_SYNC_MAX_BASELINE_CHARS,
+    )
+    return baseline[:XJ_SYNC_MAX_BASELINE_CHARS]
+
+
 async def _fetch_document(config: IntegrationConfig, doc: dict) -> dict | None:
     """取单篇全文；失败或空响应返回 None（调用方计入 failed 并继续，绝不炸整批）。"""
     # 函数内 import：与 ai_factory._recall_own_spec 同口径，便于测试直接 monkeypatch 模块属性
@@ -338,6 +384,27 @@ async def sync_from_xuanji(config: IntegrationConfig, db: AsyncSession) -> dict:
     to_protect = [d for d in to_protect if _mine(d)]
     to_conflict = [d for d in to_conflict if _mine(d)]
 
+    # 全集快照（截断前）：末尾 bucketed/skipped 统计仍按全集口径，延后项不冒充 skipped
+    all_new, all_over = new_docs, to_overwrite
+
+    # 单轮拉取数上限（尺寸审计 F-3efdb7ad77）：拉全文与入库都在全局锁内，首轮
+    # 接入几百篇的大库会长时间持锁。超出部分本轮不动——它们的基线未刷新，下一
+    # 轮依旧落入 new/overwrite 分流，天然续传。
+    deferred = 0
+    if len(new_docs) + len(to_overwrite) > XJ_SYNC_MAX_DOCS_PER_ROUND:
+        quota = XJ_SYNC_MAX_DOCS_PER_ROUND
+        new_docs = all_new[:quota]
+        quota -= len(new_docs)
+        to_overwrite = all_over[:max(0, quota)]
+        deferred = (len(all_new) - len(new_docs)) + (len(all_over) - len(to_overwrite))
+        logger.warning(
+            "入站镜像单轮拉取数超上限（%d 篇）：本轮处理 %d 篇、延后 %d 篇"
+            "（基线未动，下一轮自动续传）",
+            XJ_SYNC_MAX_DOCS_PER_ROUND,
+            len(new_docs) + len(to_overwrite),
+            deferred,
+        )
+
     added = 0
     updated = 0
     failed = 0
@@ -354,12 +421,12 @@ async def sync_from_xuanji(config: IntegrationConfig, db: AsyncSession) -> dict:
             novel_id=None,
             folder_id=folder.id if folder is not None else None,
             title=str(full.get("title") or doc.get("title") or "")[:200],
-            content=full.get("content") or "",
+            content=_clamp_inbound_content(full.get("content"), doc_id=_doc_id(doc)),
             tags=XJ_SYNC_TAG,
             summary="",
             source="xuanji",
             xj_doc_id=_doc_id(doc),
-            xj_doc_updated_at=_norm_ts(doc.get("updatedAt")),
+            xj_doc_updated_at=_clamp_baseline(doc.get("updatedAt")),
             # 锚点属主 = 执行这次镜像的配置属主（t4-xjsync-owner）：出方向只认属主
             xj_owner_user_id=config_owner,
         )
@@ -378,8 +445,8 @@ async def sync_from_xuanji(config: IntegrationConfig, db: AsyncSession) -> dict:
         if full is None:
             failed += 1
             continue
-        item.content = full.get("content") or ""
-        item.xj_doc_updated_at = _norm_ts(doc.get("updatedAt"))
+        item.content = _clamp_inbound_content(full.get("content"), doc_id=_doc_id(doc))
+        item.xj_doc_updated_at = _clamp_baseline(doc.get("updatedAt"))
         touched.append(item)
         updated += 1
 
@@ -405,7 +472,7 @@ async def sync_from_xuanji(config: IntegrationConfig, db: AsyncSession) -> dict:
         except Exception:  # noqa: BLE001  FTS 不可用不阻塞同步
             logger.debug("资料库 FTS 同步失败（不影响本轮同步结果）", exc_info=True)
 
-    bucketed = {_doc_id(d) for d in (*new_docs, *to_overwrite, *to_protect, *to_conflict)}
+    bucketed = {_doc_id(d) for d in (*all_new, *all_over, *to_protect, *to_conflict)}
     skipped = sum(1 for doc in tree_docs if _doc_id(doc) and _doc_id(doc) not in bucketed)
 
     return {
