@@ -274,6 +274,10 @@ class LibraryItem(Base):
     xj_doc_updated_at: Mapped[str] = mapped_column(String(40), default="")  # 上次同步时的璇玑 updatedAt 基线
     xj_local_dirty: Mapped[bool] = mapped_column(default=False)  # 本地已改、尚未回写璇玑
     xj_conflict: Mapped[bool] = mapped_column(default=False)  # 两边都改，待人工裁决（两边暂不动）
+    # t4-xjsync-owner：镜像锚点属主 = 入站镜像创建时那份 IntegrationConfig 的 user_id。
+    # 可空 = 历史存量未认领（出方向 fail-closed：不推、不清 dirty，入站命中锚点后认领）。
+    # 故意不建 FK：SQLite 存量库靠 db._ensure_column 追加列，与既有 xj_* 列同口径。
+    xj_owner_user_id: Mapped[int | None] = mapped_column(nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)
 
