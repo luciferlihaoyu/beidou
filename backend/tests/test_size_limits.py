@@ -69,7 +69,12 @@ SSE_CT = {"content-type": "text/event-stream"}
 
 
 def _sse(*deltas) -> bytes:
-    """把若干 delta 拼成 OpenAI 兼容的 SSE 响应体（不带 usage 尾帧）。"""
+    """把若干 delta 拼成 OpenAI 兼容的 SSE 响应体（不带 usage 尾帧）。
+
+    deltas 必须是 OpenAI delta **对象**（``{"content": ...}`` /
+    ``{"reasoning_content": ...}``）——生产 pump 会做 ``delta.get(...)``，
+    喂裸字符串会在生产侧炸 AttributeError（既不是测试要的中止路径，也不真实）。
+    """
     lines = ["data: " + json.dumps({"choices": [{"delta": d}]}, ensure_ascii=False) for d in deltas]
     lines.append("data: [DONE]")
     return ("\n\n".join(lines) + "\n\n").encode()
@@ -165,7 +170,9 @@ class TestStreamAccumulationBudget:
         判据而不是单帧判据。错误帧走既有 settle 形状（data: {"error": ...}），
         之后没有 done 帧。
         """
-        frames, saved = self._run_stream(monkeypatch, ["x" * 300, "y" * 300], 500)
+        frames, saved = self._run_stream(
+            monkeypatch, [{"content": "x" * 300}, {"content": "y" * 300}], 500
+        )
         assert saved == [], "中止后绝不能把半截回复写进对话历史"
         assert not any('"done"' in f for f in frames), "中止后不得发 done（前端会把截断当完整）"
         error_frames = [f for f in frames if '"error"' in f]
@@ -183,7 +190,9 @@ class TestStreamAccumulationBudget:
 
     def test_under_budget_stream_completes_normally(self, monkeypatch):
         """预算内的正常流不受影响：done 帧 + on_complete 收到全文（防误伤）。"""
-        frames, saved = self._run_stream(monkeypatch, ["x" * 300, "y" * 199], 500)
+        frames, saved = self._run_stream(
+            monkeypatch, [{"content": "x" * 300}, {"content": "y" * 199}], 500
+        )
         assert saved == ["x" * 300 + "y" * 199], "预算内必须完整收尾"
         assert any('"done"' in f for f in frames)
 
