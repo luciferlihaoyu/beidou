@@ -204,6 +204,9 @@ class AlistClient:
         """下载文件到内存：先 POST /api/fs/get 拿 raw_url（带签名直链），再 GET raw_url 取字节。
 
         用于小文件（如备份 zip）；不适合大文件（会全部加载到内存）。
+        尺寸审计（F-a9ba1836eb）：下载走 url_guard.guarded_request（与全站出站
+        同一口径），响应体上限 = MAX_DOWNLOAD_BYTES（256MB，备份 zip 场景）——
+        Content-Length 声明超限直接拒，流式累计超限立即中止，单一口径不另设限。
         """
         meta = await self._req("POST", "/api/fs/get", json_body={"path": self._norm(path)})
         raw_url = meta.get("raw_url")

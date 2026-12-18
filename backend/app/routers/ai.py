@@ -177,6 +177,15 @@ async def delete_config(config_id: int, user: User = Depends(get_current_user), 
 KEEPALIVE_SECONDS: float | None = None
 
 
+# 尺寸审计（F-b0776c9534）：流式输出的**累积预算**。正文（parts）与思考段
+# （reasoning_parts）的累计字符数各自超过该值即中止整条流（走既有 settle 错误
+# 路径，on_complete 不执行、历史不落库）。取值依据：正常回复最多十几万字
+# （整章润色预算 24000 tokens），2_000_000 字符留有几十倍余量；而 base_url 是
+# 用户可控端点，攻击者可以让它无限吐 delta 把共享进程内存撑爆。模块级变量，
+# 测试可临时调小（与 KEEPALIVE_SECONDS 同一取向）。
+STREAM_OUTPUT_MAX_CHARS = 2_000_000
+
+
 # 准备函数的返回形态：messages，或 (实际使用的配置, messages)
 PrepareResult = list[dict] | tuple[AIConfig, list[dict]]
 
@@ -377,6 +386,12 @@ async def _stream_openai(
             finish_reason: str | None = None
             usage: dict = {}
             upstream_ok = False
+            # 尺寸审计（F-b0776c9534）：累计字符数的运行计数，随 round_parts /
+            # reasoning_parts 每轮重置（两者也每轮重置，计数与真实内存峰值一致；
+            # parts 虽跨轮累积，但重试只在零正文轮之后发生，此时计数与 parts 同步
+            # 归零），超限即中止整条流。命名避开既有日志测量变量 reasoning_chars。
+            reply_budget_chars = 0
+            reasoning_budget_chars = 0
             stream = paced_upstream(lambda q: pump(q, url, payload, headers), keepalive=keepalive)
             try:
                 async for kind, item in stream:
@@ -409,9 +424,21 @@ async def _stream_openai(
                         finish_reason = choice["finish_reason"]
                     delta = choice.get("delta") or {}
                     if delta.get("reasoning_content"):
+                        reasoning_budget_chars += len(delta["reasoning_content"])
+                        if reasoning_budget_chars > STREAM_OUTPUT_MAX_CHARS:
+                            yield await settle(
+                                f"上游思考段超过 {STREAM_OUTPUT_MAX_CHARS} 字上限，已中止（防失控输出耗尽内存）"
+                            )
+                            return
                         reasoning_parts.append(delta["reasoning_content"])
                     content = delta.get("content")
                     if content:
+                        reply_budget_chars += len(content)
+                        if reply_budget_chars > STREAM_OUTPUT_MAX_CHARS:
+                            yield await settle(
+                                f"上游输出超过 {STREAM_OUTPUT_MAX_CHARS} 字上限，已中止（防失控输出耗尽内存）"
+                            )
+                            return
                         parts.append(content)
                         round_parts.append(content)
                         yield f"data: {json.dumps({'content': content}, ensure_ascii=False)}\n\n"
