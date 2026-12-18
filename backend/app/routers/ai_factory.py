@@ -41,6 +41,7 @@ from ..deps import ensure_chapter_in_project, get_ai_config, get_current_user
 import logging
 
 from ..failure_kinds import classify_failure, empty_output_error
+from ..url_guard import UrlGuardError, ensure_public_http_url_async
 
 logger = logging.getLogger("beidou.ai_factory")
 
@@ -155,7 +156,8 @@ async def _chat_text(
     - ``delta.reasoning_content``（思考段）丢弃，一字不许混进正文；
     - 响应 content-type 不是 text/event-stream（网关忽略 stream 参数直接回 JSON）
       → 走原 JSON 解析兜底（_content_from_json_response）；
-    - 非 200 文案形状不变：``AI 接口返回 {status}: {body[:200]}``；
+    - 非 200 文案形状：``AI 接口返回 {status}``（SSRF 审计 F-949fb92f63 后不再回显
+      上游 body，只保留状态码前缀——错误分类与「AI 接口返回 NNN」的既有断言不受影响）；
     - 上游中途断流/空内容 → empty_output_error（断流已收到的半截正文也整段弃用，
       绝不把半章当成品返回）；
     - 超时仍走 llm_timeouts.openai_timeout(json_seconds())，不新增裸超时。
@@ -165,10 +167,19 @@ async def _chat_text(
     """
     url = _normalize_base(config.base_url) + "/v1/chat/completions"
     headers = {"Authorization": f"Bearer {config.api_key}"}
+    # SSRF 审计（F-949fb92f63）：AIConfig.base_url 出站前过统一守卫（保存入口已校验一次，
+    # 这里是每次抓取前的复核）；下面的非 200 文案也改成只带状态码，不再回显上游 body。
+    try:
+        await ensure_public_http_url_async(url)
+    except UrlGuardError as exc:
+        raise HTTPException(400, f"AI 接口地址校验失败：{exc}")
     # 统一走 llm_timeouts：默认 15 分钟。这些任务一次要吐几千字结构化 JSON，
     # 思考型模型 3 分钟很正常，短超时会让用户看到「点了一键生成，过一会儿什么都没有」。
     # （解析器必须内联写在 AsyncClient(...) 实参处：AST 契约测试按调用点表达式钉超时。）
-    async with httpx.AsyncClient(timeout=llm_timeouts.openai_timeout(llm_timeouts.json_seconds())) as client:
+    async with httpx.AsyncClient(
+        timeout=llm_timeouts.openai_timeout(llm_timeouts.json_seconds()),
+        follow_redirects=False,  # SSRF 审计：用户配置端点的重定向不自动跟随
+    ) as client:
         first_round_measurements: dict | None = None
         # A5：第二轮预算由**第一轮的实测思考量**决定，所以不能在循环开头就算死——
         # 原先这里固定 max_tokens*2，于是 400 的结算段只能拿到 800，而思考本身要 1300+ 字，
@@ -210,10 +221,18 @@ async def _chat_text(
                     payload["reasoning_effort"] = "minimal"
                 async with client.stream("POST", url, json=payload, headers=headers) as resp:
                     if resp.status_code != 200:
-                        body = (await resp.aread()).decode(errors="ignore")[:200]
                         if 400 <= resp.status_code < 500 and send_stream_options:
                             continue  # 大概率是网关不认 stream_options：去掉重试一次
-                        raise HTTPException(502, f"AI 接口返回 {resp.status_code}: {body}")
+                        # SSRF 审计（F-949fb92f63）：归因与展示分家——内部归因照旧读
+                        # body（nightly 的 job.last_error_code 靠它分类），异常文案只带
+                        # 状态码+分类码，绝不回显 body 片段。
+                        try:
+                            excerpt = (await resp.aread()).decode(errors="ignore")[:500]
+                        except httpx.HTTPError:
+                            excerpt = ""
+                        info = classify_failure(f"{resp.status_code} {excerpt}")
+                        suffix = f"（分类 {info.code}）" if info.code != "unknown" else ""
+                        raise HTTPException(502, f"AI 接口返回 {resp.status_code}{suffix}")
                     content_type = (resp.headers.get("content-type") or "").lower()
                     if "text/event-stream" not in content_type:
                         # 必须的兜底：网关忽略 stream 参数直接回 JSON → 原解析分支。

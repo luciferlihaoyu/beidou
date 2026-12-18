@@ -32,6 +32,7 @@ from ..deps import count_words, ensure_chapter_in_project, get_current_user
 from ..failure_kinds import classify_failure
 from ..models import AiChapterJob, AiProject, Chapter, Novel, User, Volume, utcnow  # u0a：db.get(Chapter,...) 裸取点清零，取章挪进 deps.ensure_chapter_in_project（select(Chapter) 列表查询保留）
 from ..sse import paced_await, paced_upstream, sse_streaming
+from ..url_guard import UrlGuardError, ensure_public_http_url_async
 from ..utils import chapter_display_title, order_chapters, strip_html
 from .ai_factory import (
     _estimate_tokens,
@@ -287,7 +288,15 @@ async def batch_run(
 
                 text = ""
                 gen_error = ""
+                # SSRF 审计（X-31d2229198）：批量连跑同样出站到用户配置的 base_url，
+                # 每章生成前复核一次；校验失败按既有「单章失败」口径走（不炸整批）。
+                try:
+                    await ensure_public_http_url_async(url)
+                except UrlGuardError as exc:
+                    gen_error = f"AI 接口地址校验失败：{exc}"
                 for attempt in range(2):
+                    if gen_error:
+                        break
                     if attempt:
                         # 重试前：SSE 注明「重试中」，job 重置回 pending 再重跑
                         yield _sse({"event": "retry", "job_id": job.id, "title": title, "message": f"生成失败，重试中（{gen_error[:80]}）"})
@@ -300,12 +309,21 @@ async def batch_run(
                     async def pump(queue: asyncio.Queue) -> None:
                         try:
                             async with _httpx.AsyncClient(
-                                timeout=llm_timeouts.openai_timeout(llm_timeouts.stream_read_seconds())
+                                timeout=llm_timeouts.openai_timeout(llm_timeouts.stream_read_seconds()),
+                                follow_redirects=False,  # SSRF 审计：用户配置端点的重定向不自动跟随
                             ) as client:
                                 async with client.stream("POST", url, json=payload, headers=headers) as resp:
                                     if resp.status_code != 200:
-                                        body = (await resp.aread()).decode(errors="ignore")[:200]
-                                        await queue.put(("fatal", f"AI 接口返回 {resp.status_code}: {body}"))
+                                        # SSRF 审计（X-31d2229198 同源）：归因与展示分家——
+                                        # 内部错误归因照旧读 body（quota/限流靠它分类），
+                                        # 客户端文本只带状态码+分类码，绝不回显 body 片段。
+                                        try:
+                                            excerpt = (await resp.aread()).decode(errors="ignore")[:500]
+                                        except _httpx.HTTPError:
+                                            excerpt = ""
+                                        info = classify_failure(f"{resp.status_code} {excerpt}")
+                                        suffix = f"（分类 {info.code}）" if info.code != "unknown" else ""
+                                        await queue.put(("fatal", f"AI 接口返回 {resp.status_code}{suffix}"))
                                         return
                                     async for line in resp.aiter_lines():
                                         await queue.put(("line", line))

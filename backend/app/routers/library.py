@@ -16,6 +16,7 @@ from .. import llm_timeouts
 from ..db import get_db
 from ..deps import get_current_user, get_default_ai_config, get_owned_novel
 from ..models import IntegrationConfig, LibraryFolder, LibraryItem, Novel, User
+from ..url_guard import UrlGuardError, ensure_public_http_url_async
 
 router = APIRouter(prefix="/api/library", tags=["library"])
 
@@ -591,6 +592,11 @@ async def organize_item(item_id: int, user: User = Depends(get_current_user), db
         '{"summary": "...", "tags": ["..."], "suggested_folder": "...", "reason": "一句话理由"}'
     )
     url = config.base_url.rstrip("/") + "/v1/chat/completions"
+    # SSRF 审计（X-31d2229198 共用校验器）：出站前复核用户配置的 base_url。
+    try:
+        await ensure_public_http_url_async(url)
+    except UrlGuardError as exc:
+        raise HTTPException(400, f"AI 接口地址校验失败：{exc}")
     payload = {
         "model": config.model,
         "messages": [{"role": "user", "content": prompt}],
@@ -599,7 +605,9 @@ async def organize_item(item_id: int, user: User = Depends(get_current_user), db
     }
     try:
         # 素材归类是辅助 LLM 任务：统一走 AUX 口径（默认 10 分钟）
-        async with httpx.AsyncClient(timeout=llm_timeouts.openai_timeout(llm_timeouts.aux_seconds())) as client:
+        async with httpx.AsyncClient(
+            timeout=llm_timeouts.openai_timeout(llm_timeouts.aux_seconds()), follow_redirects=False
+        ) as client:
             resp = await client.post(url, json=payload, headers={"Authorization": f"Bearer {config.api_key}"})
     except httpx.HTTPError as exc:
         raise HTTPException(400, f"无法连接 AI 接口: {exc.__class__.__name__}")

@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..alist import AlistClient, AlistError
 from ..db import Base, get_db
 from ..deps import get_current_user
+from ..url_guard import UrlGuardError, ensure_public_http_url_async, guarded_request
 from ..models import (
     AiChapterJob,
     AiProject,
@@ -98,6 +99,18 @@ async def get_integration(user: User = Depends(get_current_user), db: AsyncSessi
 @router.put("")
 async def save_integration(data: IntegrationIn, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     config = await _get_config(user, db)
+    # SSRF 审计（F-04dff08c15）：alist_url / xuanji_url 是用户可控出站目标——保存入口先过
+    # 统一守卫（留空 = 清空/停用该集成，不校验）；每次出站前另有逐跳复核。
+    if data.alist_url.strip():
+        try:
+            await ensure_public_http_url_async(data.alist_url)
+        except UrlGuardError as exc:
+            raise HTTPException(400, f"AList 地址校验失败：{exc}")
+    if data.xuanji_url.strip():
+        try:
+            await ensure_public_http_url_async(data.xuanji_url)
+        except UrlGuardError as exc:
+            raise HTTPException(400, f"璇玑地址校验失败：{exc}")
     config.alist_url = data.alist_url.strip()
     config.alist_username = data.alist_username.strip()
     config.alist_root = ("/" + data.alist_root.strip().strip("/")) if data.alist_root.strip() else "/"
@@ -417,15 +430,25 @@ async def download_alist_backup(
 
 # ---------- 璇玑知识库 ----------
 
-def _xuanji_base(config: IntegrationConfig) -> str:
+async def _xuanji_base(config: IntegrationConfig) -> str:
+    """取璇玑出站基址并过出站守卫（SSRF 审计 F-04dff08c15：保存时校验 + 这里每次出站前复核）。"""
     if not config.xuanji_url:
         raise HTTPException(400, "请先在「账号设置 → 集成」里填写璇玑地址")
-    return config.xuanji_url.rstrip("/")
+    base = config.xuanji_url.rstrip("/")
+    try:
+        await ensure_public_http_url_async(base)
+    except UrlGuardError as exc:
+        raise HTTPException(400, f"璇玑地址校验失败：{exc}")
+    return base
 
 
 async def _xuanji_call(config: IntegrationConfig, procedure: str, input_data: dict | None = None):
-    """调用璇玑的 tRPC 查询接口（superjson 格式，GET）。返回解包后的 data。"""
-    base = _xuanji_base(config)
+    """调用璇玑的 tRPC 查询接口（superjson 格式，GET）。返回解包后的 data。
+
+    出站走 guarded_request：重定向不自动跟随、每一跳重新校验解析地址，
+    响应体缓冲有上限（SSRF 审计 F-04dff08c15）。
+    """
+    base = await _xuanji_base(config)
     url = f"{base}/api/trpc/{procedure}"
     params = {}
     if input_data is not None:
@@ -434,8 +457,10 @@ async def _xuanji_call(config: IntegrationConfig, procedure: str, input_data: di
     if config.xuanji_api_key:
         headers["Authorization"] = f"Bearer {config.xuanji_api_key}"
     try:
-        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-            resp = await client.get(url, params=params, headers=headers)
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await guarded_request(client, "GET", url, params=params, headers=headers)
+    except UrlGuardError as exc:
+        raise HTTPException(400, f"璇玑地址校验失败：{exc}")
     except httpx.HTTPError as exc:
         raise HTTPException(400, f"无法连接璇玑: {exc.__class__.__name__}")
     if resp.status_code in (401, 403):
@@ -466,10 +491,12 @@ async def _xuanji_call(config: IntegrationConfig, procedure: str, input_data: di
 async def test_xuanji(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     """璇玑连通性测试：ping 公共接口探活 + 带 Key 读知识库树验证权限。"""
     config = await _get_config(user, db)
-    base = _xuanji_base(config)
+    base = await _xuanji_base(config)
     try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-            resp = await client.get(f"{base}/api/trpc/ping")
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await guarded_request(client, "GET", f"{base}/api/trpc/ping")
+    except UrlGuardError as exc:
+        raise HTTPException(400, f"璇玑地址校验失败：{exc}")
     except httpx.HTTPError as exc:
         raise HTTPException(400, f"无法连接璇玑: {exc.__class__.__name__}")
     if resp.status_code >= 400:
@@ -525,14 +552,16 @@ async def _xuanji_mcp(config: IntegrationConfig, tool: str, args: dict):
     写能力走这里（document_upsert/folder_create 等 MCP 工具），
     读取走 _xuanji_call（tRPC）。响应兼容纯 JSON 与 SSE（text/event-stream）。
     """
-    base = _xuanji_base(config)
+    base = await _xuanji_base(config)
     headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
     if config.xuanji_api_key:
         headers["Authorization"] = f"Bearer {config.xuanji_api_key}"
     payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}}
     try:
-        async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
-            resp = await client.post(f"{base}/api/mcp", json=payload, headers=headers)
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await guarded_request(client, "POST", f"{base}/api/mcp", json=payload, headers=headers)
+    except UrlGuardError as exc:
+        raise HTTPException(400, f"璇玑地址校验失败：{exc}")
     except httpx.HTTPError as exc:
         raise HTTPException(400, f"无法连接璇玑: {exc.__class__.__name__}")
     if resp.status_code in (401, 403):
