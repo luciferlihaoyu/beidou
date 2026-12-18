@@ -28,14 +28,19 @@ SSO Launch 协议 v1（固定契约，不得更改）：
 - 已存在用户不更新角色（v1 不做角色同步）。
 - token 经 URL query 传递是 302 无响应体下的最小衔接方案；前端拿到后应
   立即用 history.replaceState 清除 URL 中的 sso_token，避免残留历史记录。
+
+P1 加固（审计 F-d62c4146b3）：v2 验签（含同步 JWKS 拉取）经 anyio 丢进
+worker 线程，不再阻塞事件循环；未知 kid 短 TTL 负缓存，随机 kid 不再每次
+触发外部 JWKS 请求；/sso/launch 按来源 IP 做内存级固定窗口限流（429）。
 """
 
 import logging
 import time
 
+import anyio
 import httpx
 import jwt
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -59,23 +64,93 @@ _SSO_ALGORITHM = "HS256"
 _INVALID_MSG = "凭证无效或已过期"
 
 # ─── v2（EdDSA/JWKS）公钥缓存 ───
-# {kid: {"key": PyJWK, "fetched": unix}}；TTL 1 小时，kid 未命中强制刷新一次。
+# {kid: {"key": PyJWK, "fetched": unix}}；TTL 1 小时，kid 未命中刷新一次。
 _JWK_CACHE: dict[str, dict] = {}
 _JWK_TTL = 3600
 
+# 未知 kid 负缓存：{kid: 到期 unix}。TTL 内同一未知 kid 不再触发 JWKS
+# 刷新——否则随机 kid 的未登录请求每次都是一次外部请求（5s 超时）。
+# 只在「确实刷新过一次、刷新后仍找不到该 kid」时登记。
+_UNKNOWN_KIDS: dict[str, float] = {}
+_UNKNOWN_KID_TTL = 60.0
+# 容量上限：随机 kid 不可控，超限即清空重来（负缓存只是省外部请求的
+# 优化，丢了不影响验签正确性与安全语义），防止内存被随机 kid 灌爆。
+_UNKNOWN_KIDS_MAX = 1024
+
+# ─── /sso/launch 内存级限流（固定窗口，按来源 IP）───
+# 该端点未登录即可打，限流是 JWKS 刷新的最后一层兜底（超限 429）。
+# 来源只取 request.client.host：不采信 X-Forwarded-For——本服务无「信任
+# 反向代理」配置，客户端可任意伪造该头绕过限流（等于没有限流）。若日后
+# 部署确在反向代理之后，须在此按可信代理列表来解析。
+# 测试环境 TestClient 的 client.host 是 "testclient"。
+_LAUNCH_RATE_MAX = 60          # 每窗口最多请求次数（<= 0 关闭限流）
+_LAUNCH_RATE_WINDOW = 60.0     # 窗口秒数
+_LAUNCH_HITS: dict[str, tuple[int, float]] = {}  # {来源: (窗口内计数, 窗口起始)}
+_LAUNCH_HITS_MAX = 4096        # 来源数上限（防内存被大量来源灌爆）
+_RATE_LIMIT_MSG = "请求过于频繁，请稍后再试"
+
 
 def _fetch_jwks_sync(url: str) -> dict:
-    """同步拉取 JWKS（FastAPI 线程池里跑，不阻塞事件循环）。"""
+    """同步拉取 JWKS（由 anyio worker 线程调用，不阻塞事件循环）。"""
     resp = httpx.get(url, timeout=5.0)
     resp.raise_for_status()
     return resp.json()
 
 
+def _refresh_jwks(now: float) -> None:
+    """拉一次 JWKS 并写入公钥缓存（同步；只在 worker 线程里被调用）。"""
+    jwks = _fetch_jwks_sync(settings.tiangong_jwks_url)
+    for k in jwks.get("keys", []):
+        if k.get("kid"):
+            _JWK_CACHE[k["kid"]] = {
+                "key": jwt.PyJWK.from_dict(k),
+                "fetched": now,
+            }
+
+
+def _remember_unknown_kid(kid: str, now: float) -> None:
+    """登记未知 kid 的短 TTL 负缓存（顺手清理过期项，超容则清空重来）。"""
+    for k in [k for k, exp in _UNKNOWN_KIDS.items() if exp <= now]:
+        _UNKNOWN_KIDS.pop(k, None)
+    if len(_UNKNOWN_KIDS) >= _UNKNOWN_KIDS_MAX:
+        _UNKNOWN_KIDS.clear()
+    _UNKNOWN_KIDS[kid] = now + _UNKNOWN_KID_TTL
+
+
+def _check_launch_rate_limit(request: Request) -> None:
+    """按来源 IP 的固定窗口计数限流；超限抛 429（统一文案，不区分票真伪）。"""
+    max_hits = _LAUNCH_RATE_MAX
+    if max_hits <= 0:  # 逃生口：<=0 关闭限流
+        return
+    now = time.time()
+    host = request.client.host if request.client else "unknown"
+    count, window_start = _LAUNCH_HITS.get(host, (0, 0.0))
+    if now - window_start >= _LAUNCH_RATE_WINDOW:
+        count, window_start = 0, now
+    count += 1
+    if count > max_hits:
+        # 超限请求同样计入窗口：持续轰炸在窗口内一直 429
+        _LAUNCH_HITS[host] = (count, window_start)
+        raise HTTPException(429, _RATE_LIMIT_MSG)
+    if len(_LAUNCH_HITS) >= _LAUNCH_HITS_MAX:
+        for k in [k for k, (_, ws) in _LAUNCH_HITS.items() if now - ws >= _LAUNCH_RATE_WINDOW]:
+            _LAUNCH_HITS.pop(k, None)
+        if len(_LAUNCH_HITS) >= _LAUNCH_HITS_MAX:
+            _LAUNCH_HITS.clear()
+    _LAUNCH_HITS[host] = (count, window_start)
+
+
 def _verify_v2(token: str) -> dict:
     """v2 验签：拉天宫 JWKS 按 kid 找 Ed25519 公钥验 EdDSA 票。
 
-    - 缓存命中 kid 直接验；未命中/验签失败强制刷新一次再验（轮换容错）。
+    - 缓存命中 kid 直接验；未命中刷新一次再验（轮换容错）。
+    - 未知 kid 的票记 60s 负缓存：TTL 内不再重复刷新 JWKS（审计
+      F-d62c4146b3：随机 kid 的未登录请求每次都会打一次外部请求）。
     - PyJWT 自动校验 exp；任何失败抛 jwt.PyJWTError（调用方统一 401）。
+
+    ⚠️ 同步函数：由 sso_launch 经 anyio.to_thread.run_sync 在 worker 线程
+    调用。httpx 同步拉取 timeout 5s，留在事件循环上会把未登录请求变成
+    最长 ~10s 的阻塞源（审计 F-d62c4146b3）。
     """
     try:
         header = jwt.get_unverified_header(token)
@@ -83,6 +158,9 @@ def _verify_v2(token: str) -> dict:
         raise
     kid = header.get("kid")
     alg = header.get("alg")
+
+    # 负缓存键：非字符串 kid 一律不登记（只缓存「刷新过仍找不到」的非空 kid）。
+    kid_key = kid if isinstance(kid, str) else ""
 
     now = time.time()
 
@@ -93,28 +171,15 @@ def _verify_v2(token: str) -> dict:
 
     pyjwk = _pick(kid)
     if pyjwk is None and settings.tiangong_jwks_url:
-        jwks = _fetch_jwks_sync(settings.tiangong_jwks_url)
-        for k in jwks.get("keys", []):
-            if k.get("kid"):
-                _JWK_CACHE[k["kid"]] = {
-                    "key": jwt.PyJWK.from_dict(k),
-                    "fetched": now,
-                }
-        pyjwk = _pick(kid)
+        # 负缓存命中（TTL 内已确认该 kid 不在 JWKS 中）→ 跳过刷新直接拒。
+        if not (kid_key and _UNKNOWN_KIDS.get(kid_key, 0.0) > now):
+            _refresh_jwks(now)
+            pyjwk = _pick(kid)
+            if pyjwk is None and kid_key:
+                _remember_unknown_kid(kid_key, now)
 
     if pyjwk is None:
-        # kid 未知的票（轮换后新 kid）：强制刷一次 JWKS 再试
-        if settings.tiangong_jwks_url:
-            jwks = _fetch_jwks_sync(settings.tiangong_jwks_url)
-            for k in jwks.get("keys", []):
-                if k.get("kid"):
-                    _JWK_CACHE[k["kid"]] = {
-                        "key": jwt.PyJWK.from_dict(k),
-                        "fetched": now,
-                    }
-            pyjwk = _pick(kid)
-        if pyjwk is None:
-            raise jwt.InvalidKeyError("kid not found in JWKS")
+        raise jwt.InvalidKeyError("kid not found in JWKS")
 
     if alg != "EdDSA":
         raise jwt.InvalidAlgorithmError(f"unexpected alg {alg}")
@@ -198,9 +263,13 @@ async def _resolve_or_create_user(db: AsyncSession, payload: dict) -> User:
 
 @router.get("/launch")
 async def sso_launch(
+    request: Request,
     token: str = Query(default=""),
     db: AsyncSession = Depends(get_db),
 ):
+    # 0) 来源限流：未登录可打的端点先计数，超限统一 429（不泄露票是否有效）
+    _check_launch_rate_limit(request)
+
     # 1) SSO 配置：v2（JWKS）与 v1（共享密钥）都未配置 → 501
     if not settings.tiangong_jwks_url and not settings.tiangong_sso_secret:
         return JSONResponse(status_code=501, content={"detail": "SSO 未配置"})
@@ -217,7 +286,10 @@ async def sso_launch(
     payload = None
     if settings.tiangong_jwks_url:
         try:
-            payload = _verify_v2(token)
+            # _verify_v2 内含同步 httpx 拉 JWKS（timeout 5s）：必须丢进 worker
+            # 线程，不能在事件循环上直接调（审计 F-d62c4146b3：未登录的一个请求
+            # 即可阻塞事件循环最长约 10s）。
+            payload = await anyio.to_thread.run_sync(_verify_v2, token)
         except jwt.PyJWTError as exc:  # 票本身无效（验签/exp/kid 等失败）
             logger.warning("SSO v2 验签失败（无效票，401）：%s", exc)
             raise HTTPException(401, _INVALID_MSG) from exc
