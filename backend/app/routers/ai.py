@@ -21,6 +21,7 @@ from ..db import get_db
 from ..deps import get_ai_config, get_current_user, get_owned_novel
 from ..models import AIConfig, Chapter, ChatMessage, Novel, User
 from ..sse import paced_upstream, sse_streaming
+from ..url_guard import UrlGuardError, ensure_public_http_url_async
 from ..utils import strip_html
 
 logger = logging.getLogger("beidou.ai")
@@ -85,12 +86,18 @@ async def list_config_models(config_id: int, user: User = Depends(get_current_us
         raise HTTPException(400, "该配置还没有填写 API Key")
     url = _normalize_base(config.base_url) + "/v1/models"  # OpenAI 兼容标准路径
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=8.0)) as client:
+        await ensure_public_http_url_async(url)
+    except UrlGuardError as exc:
+        return {"models": [], "error": f"接口地址校验失败：{exc}"}
+    try:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(20.0, connect=8.0), follow_redirects=False
+        ) as client:
             resp = await client.get(url, headers={"Authorization": f"Bearer {config.api_key}"})
     except httpx.HTTPError as exc:
         return {"models": [], "error": f"无法连接端点：{exc.__class__.__name__}"}
     if resp.status_code != 200:
-        return {"models": [], "error": f"端点返回 HTTP {resp.status_code}：{resp.text[:120]}"}
+        return {"models": [], "error": f"端点返回 HTTP {resp.status_code}"}
     try:
         data = resp.json()
         models = sorted({m["id"] for m in data.get("data", []) if isinstance(m, dict) and m.get("id")})
@@ -103,6 +110,12 @@ async def list_config_models(config_id: int, user: User = Depends(get_current_us
 
 @router.post("/configs", response_model=AIConfigOut)
 async def create_config(data: AIConfigIn, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    # SSRF 审计（X-31d2229198）：base_url 是用户可控出站目标——保存入口先过统一守卫
+    # （出站前每次抓取还有第二次复核，见 _stream_openai / test_connection 等）。
+    try:
+        await ensure_public_http_url_async(data.base_url)
+    except UrlGuardError as exc:
+        raise HTTPException(400, f"Base URL 校验失败：{exc}")
     if data.is_default:
         await db.execute(update(AIConfig).where(AIConfig.user_id == user.id).values(is_default=False))
     config = AIConfig(user_id=user.id, **data.model_dump())
@@ -123,6 +136,10 @@ async def update_config(
     config = await db.get(AIConfig, config_id)
     if config is None or config.user_id != user.id:
         raise HTTPException(404, "配置不存在")
+    try:
+        await ensure_public_http_url_async(data.base_url)
+    except UrlGuardError as exc:
+        raise HTTPException(400, f"Base URL 校验失败：{exc}")
     if data.is_default:
         await db.execute(update(AIConfig).where(AIConfig.user_id == user.id).values(is_default=False))
     for key, value in data.model_dump().items():
@@ -221,13 +238,15 @@ async def _stream_openai(
             """
             try:
                 async with httpx.AsyncClient(
-                    timeout=llm_timeouts.openai_timeout(llm_timeouts.stream_read_seconds())
+                    timeout=llm_timeouts.openai_timeout(llm_timeouts.stream_read_seconds()),
+                    follow_redirects=False,  # SSRF 审计：用户配置端点的重定向不自动跟随
                 ) as client:
                     request_payload = payload
                     for _attempt in range(2):
                         async with client.stream("POST", url, json=request_payload, headers=headers) as resp:
                             if resp.status_code != 200:
-                                body = (await resp.aread()).decode(errors="ignore")[:300]
+                                # SSRF 审计（F-edba194892 同源）：错误文案只带状态码，
+                                # 不回显上游响应体（此前 body[:300] 会被透给前端）。
                                 if 400 <= resp.status_code < 500 and (
                                     "stream_options" in request_payload or "reasoning_effort" in request_payload
                                 ):
@@ -237,7 +256,7 @@ async def _stream_openai(
                                     request_payload.pop("stream_options", None)
                                     request_payload.pop("reasoning_effort", None)
                                     continue
-                                await queue.put(("fatal", f"AI 接口返回 {resp.status_code}: {body}"))
+                                await queue.put(("fatal", f"AI 接口返回 {resp.status_code}"))
                                 return
                             async for line in resp.aiter_lines():
                                 await queue.put(("line", line))
@@ -312,6 +331,13 @@ async def _stream_openai(
             yield f"data: {json.dumps({'stage': 'model', 'model': cfg.model}, ensure_ascii=False)}\n\n"
 
         url = _normalize_base(cfg.base_url) + "/v1/chat/completions"
+        # SSRF 审计（X-31d2229198）：出站前对已保存的 base_url 再复核一次
+        # （保存入口已校验过一次；DNS 记录可能被改，这里以最新解析为准）。
+        try:
+            await ensure_public_http_url_async(url)
+        except UrlGuardError as exc:
+            yield await settle(f"AI 接口地址校验失败：{exc}")
+            return
         headers = {"Authorization": f"Bearer {cfg.api_key}"}
         first_round_measurements: dict | None = None
 
@@ -518,6 +544,12 @@ async def test_connection(
         raise HTTPException(400, "请提供 config_id，或同时提供 base_url 与 api_key")
 
     url = _normalize_base(base_url) + "/v1/chat/completions"
+    # SSRF 审计（F-edba194892）：dry-run 的 base_url 完全由请求体给出，出站前必须过守卫；
+    # 顺带把「错误信息回显上游 body」一并掐掉（下面的非 200 分支只报状态码）。
+    try:
+        await ensure_public_http_url_async(url)
+    except UrlGuardError as exc:
+        raise HTTPException(400, f"Base URL 校验失败：{exc}")
     payload = {
         "model": data.model,
         "messages": [{"role": "user", "content": "回复「连接成功」四个字即可。"}],
@@ -532,7 +564,7 @@ async def test_connection(
 
     started = time.monotonic()
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx.AsyncClient(timeout=30.0, follow_redirects=False) as client:
             # 天枢前置 Cloudflare 会拦裸 python-urllib UA（403 error code: 1010）；httpx 默认 UA 实测可通，勿改用 urllib/裸 requests。
             resp = await client.post(url, json=payload, headers={"Authorization": f"Bearer {api_key}"})
     except httpx.TimeoutException:
@@ -546,23 +578,27 @@ async def test_connection(
     if resp.status_code == 404:
         raise fail(404, f"接口路径不存在（404）：{url}，请检查 Base URL 是否正确")
     if resp.status_code == 429:
-        raise fail(429, f"触发限流或额度不足（429）：{resp.text[:200]}")
+        raise fail(429, "触发限流或额度不足（429）")
     if resp.status_code != 200:
-        raise fail(502, f"接口返回 {resp.status_code}: {resp.text[:200]}")
+        raise fail(502, f"接口返回 {resp.status_code}")
 
     # 健壮解析：上游可能返回 {"error": ...}（却带 200）、缺 choices、或推理模型的
     # content 为空而把正文放在 reasoning_content 里——直接取键会 500。
+    # SSRF 审计（F-edba194892）：下面的分类仍然读上游 body（给建议用），
+    # 但**错误文案一律不回显 body**——只带状态码/分类码/我们自己的建议句。
     try:
         body = resp.json()
     except ValueError:
-        raise fail(502, f"接口返回的不是 JSON：{resp.text[:200]}")
+        raise fail(502, f"接口返回的不是 JSON（HTTP {resp.status_code}）")
     if isinstance(body, dict) and body.get("error"):
         err = body["error"]
         msg = err if isinstance(err, str) else json.dumps(err, ensure_ascii=False)
-        raise fail(502, f"接口返回错误：{msg[:200]}")
+        info = classify_failure(msg)
+        extra = f"\n建议：{info.hint}" if info.code != "unknown" else ""
+        raise HTTPException(502, f"接口返回错误（分类 {info.code}）{extra}")
     choices = body.get("choices") if isinstance(body, dict) else None
     if not choices:
-        raise fail(502, f"响应里没有 choices 字段：{json.dumps(body, ensure_ascii=False)[:200]}")
+        raise fail(502, "响应里没有 choices 字段")
     message = choices[0].get("message") or {}
     content = (message.get("content") or "").strip()
     if not content:
@@ -615,14 +651,18 @@ async def list_models(data: ModelsIn, user: User = Depends(get_current_user), db
         raise HTTPException(400, "请提供 config_id 或同时提供 base_url 与 api_key")
     url = _normalize_base(base_url) + "/v1/models"
     try:
-        async with httpx.AsyncClient(timeout=20.0) as client:
+        await ensure_public_http_url_async(url)
+    except UrlGuardError as exc:
+        raise HTTPException(400, f"Base URL 校验失败：{exc}")
+    try:
+        async with httpx.AsyncClient(timeout=20.0, follow_redirects=False) as client:
             resp = await client.get(url, headers={"Authorization": f"Bearer {api_key}"})
     except httpx.HTTPError as exc:
         raise HTTPException(400, f"无法连接: {exc.__class__.__name__}")
     if resp.status_code in (401, 403):
         raise HTTPException(400, "API Key 无效或没有权限（401/403）")
     if resp.status_code != 200:
-        raise HTTPException(400, f"接口返回 {resp.status_code}: {resp.text[:200]}")
+        raise HTTPException(400, f"接口返回 {resp.status_code}")
     try:
         models = sorted(m["id"] for m in resp.json().get("data", []) if isinstance(m, dict) and "id" in m)
     except Exception:
