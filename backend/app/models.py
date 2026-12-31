@@ -169,6 +169,35 @@ class PublishPlan(Base):
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
 
 
+class PublishSnapshot(Base):
+    """发布数据快照（批次五 t10）：手动录入平台后台数字，记录成长轨迹。
+
+    - 北斗不自动抓取平台数据，数字全部来自作者手动录入（诚实口径，绝不造假）。
+    - (novel_id, recorded_date) 联合唯一：同书同日至多一行。复合唯一用
+      UniqueConstraint（models.py 既有先例：WritingStat / WritingHourlyStat /
+      AIConfig 的 __table_args__ 写法；PublishPlan 的列级 unique=True 只适用
+      单列场景，复合场景无列级写法可用）。端点层在 add 之前查重给 422
+      （友好文案），约束本身作最后防线兜底。
+    - 新表由 db.init_db 的 create_all 自动建（与 t8 RevisionItem / t9 PublishPlan
+      同口径，create_all 对 metadata 中每张表做存在性检查、缺才 CREATE TABLE），
+      无需 _ensure_column。
+    """
+
+    __tablename__ = "publish_snapshots"
+    __table_args__ = (
+        UniqueConstraint("novel_id", "recorded_date", name="uq_publish_snapshot_novel_date"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    novel_id: Mapped[int] = mapped_column(ForeignKey("novels.id", ondelete="CASCADE"), index=True)
+    recorded_date: Mapped[date] = mapped_column(Date)  # 记录哪天的数据
+    reads: Mapped[int] = mapped_column(default=0)  # 阅读量 ≥0
+    comments: Mapped[int] = mapped_column(default=0)  # 评论数 ≥0
+    favorites: Mapped[int] = mapped_column(default=0)  # 收藏数 ≥0
+    score: Mapped[float | None] = mapped_column(nullable=True)  # 评分；填了须 0~10
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+
 class NovelTerm(Base):
     """常用词/写作用语库：人名、地名、招式、法宝、口头禅等高频用词。
 

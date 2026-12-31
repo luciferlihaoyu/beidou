@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { useParams } from "react-router";
-import { CalendarDays, Check, GitBranch, Landmark, ListChecks, MoreHorizontal, PenLine, Plus, Share2, Trash2, Users } from "lucide-react";
+import { CalendarDays, Check, GitBranch, Landmark, ListChecks, MoreHorizontal, PenLine, Plus, Share2, Trash2, TrendingUp, Users } from "lucide-react";
 import { toast } from "sonner";
 import AppShell from "@/components/AppShell";
 import OverviewCards from "@/components/OverviewCards";
@@ -14,10 +14,12 @@ import {
   type OutlineNode,
   type PublishDateCheck,
   type PublishPlan,
+  type PublishSnapshot,
   type RevisionItem,
   type WorldviewEntry,
   listChapters,
   publishPlanApi,
+  publishSnapshotApi,
   revisionApi,
 } from "@/lib/api";
 import { Badge } from "@/components/ui/badge";
@@ -943,6 +945,283 @@ function ScheduleTab({ novelId }: { novelId: number }) {
   );
 }
 
+/* ---------------- 发布数据快照（批次五 t10） ---------------- */
+
+/** 表单态：数字字段用字符串承接输入框（保存时转换；score "" = 未填） */
+interface PublishForm {
+  recorded_date: string;
+  reads: string;
+  comments: string;
+  favorites: string;
+  score: string;
+}
+
+const EMPTY_PUBLISH_FORM: PublishForm = {
+  recorded_date: "",
+  reads: "",
+  comments: "",
+  favorites: "",
+  score: "",
+};
+
+/** 环比增量配色：增=绿 / 减=红 / 持平=灰 */
+function deltaCls(d: number): string {
+  if (d > 0) return "text-green-600 dark:text-green-400";
+  if (d < 0) return "text-red-600 dark:text-red-400";
+  return "text-muted-foreground";
+}
+
+/** 环比增量文本：+123 / -45 / ±0 */
+function deltaText(d: number): string {
+  if (d > 0) return `+${d}`;
+  if (d < 0) return String(d); // 负号自带
+  return "±0";
+}
+
+/** 单项数值 + 环比增量（首条无上一条可比，只显数值） */
+function DeltaCell({ value, delta }: { value: number; delta: number | null }) {
+  return (
+    <span className="text-sm tnum">
+      {value}
+      {delta !== null && (
+        <span className={`ml-1.5 text-xs ${deltaCls(delta)}`}>{deltaText(delta)}</span>
+      )}
+    </span>
+  );
+}
+
+function PublishTab({ novelId }: { novelId: number }) {
+  const [items, setItems] = useState<PublishSnapshot[]>([]);
+  const [open, setOpen] = useState(false); // 新录入表单展开
+  const [editingId, setEditingId] = useState<number | null>(null); // 行内编辑展开
+  const [form, setForm] = useState<PublishForm>(EMPTY_PUBLISH_FORM);
+
+  const load = useCallback(() => {
+    publishSnapshotApi
+      .list(novelId)
+      .then(setItems)
+      .catch((e) => toast.error(e.message));
+  }, [novelId]);
+  useEffect(load, [load]);
+
+  function openCreate() {
+    setEditingId(null);
+    setForm(EMPTY_PUBLISH_FORM);
+    setOpen(true);
+  }
+
+  // 行内编辑：展开表单预填该行当前值
+  function openEdit(item: PublishSnapshot) {
+    setOpen(false);
+    setEditingId(item.id);
+    setForm({
+      recorded_date: item.recorded_date,
+      reads: String(item.reads),
+      comments: String(item.comments),
+      favorites: String(item.favorites),
+      score: item.score === null ? "" : String(item.score),
+    });
+  }
+
+  function closeForm() {
+    setOpen(false);
+    setEditingId(null);
+    setForm(EMPTY_PUBLISH_FORM);
+  }
+
+  async function save() {
+    if (!form.recorded_date) return toast.error("请选择日期");
+    const reads = Number(form.reads);
+    const comments = Number(form.comments);
+    const favorites = Number(form.favorites);
+    if (!Number.isInteger(reads) || reads < 0) return toast.error("阅读量需为不小于 0 的整数");
+    if (!Number.isInteger(comments) || comments < 0) return toast.error("评论数需为不小于 0 的整数");
+    if (!Number.isInteger(favorites) || favorites < 0) return toast.error("收藏数需为不小于 0 的整数");
+    const sc = form.score.trim();
+    if (sc !== "") {
+      const v = Number(sc);
+      if (!Number.isFinite(v) || v < 0 || v > 10) return toast.error("评分需在 0~10 之间");
+    }
+    const payload = {
+      recorded_date: form.recorded_date,
+      reads,
+      comments,
+      favorites,
+      score: sc === "" ? null : Number(sc),
+    };
+    try {
+      if (editingId !== null) {
+        await publishSnapshotApi.update(novelId, editingId, payload);
+        toast.success("已保存");
+      } else {
+        await publishSnapshotApi.create(novelId, payload);
+        toast.success("已录入");
+      }
+      closeForm();
+      load();
+    } catch (e) {
+      // 撞日 422：ApiError.message 即后端 detail（"当日已有记录，请在原记录上修改"）
+      toast.error((e as Error).message);
+    }
+  }
+
+  async function remove(item: PublishSnapshot) {
+    if (!window.confirm(`删除 ${item.recorded_date} 的发布记录？`)) return;
+    try {
+      await publishSnapshotApi.remove(novelId, item.id);
+      if (editingId === item.id) closeForm(); // 删掉正在编辑的行时收起表单
+      load();
+    } catch (e) {
+      toast.error((e as Error).message);
+    }
+  }
+
+  // 评分列全空则不显示评分头（grid 列模板随之少一列）
+  const showScore = items.some((i) => i.score !== null);
+  const gridCls = showScore
+    ? "grid grid-cols-[7.5rem_1fr_1fr_1fr_6.5rem_4rem] items-center gap-2"
+    : "grid grid-cols-[7.5rem_1fr_1fr_1fr_4rem] items-center gap-2";
+
+  const formBlock = (
+    <div className="space-y-4 rounded-lg border border-border bg-card p-4">
+      <div className="grid grid-cols-2 gap-4">
+        <div className="space-y-2">
+          <Label>日期</Label>
+          <Input
+            type="date"
+            value={form.recorded_date}
+            onChange={(e) => setForm({ ...form, recorded_date: e.target.value })}
+          />
+        </div>
+        <div className="space-y-2">
+          <Label>评分（可空，0~10）</Label>
+          <Input
+            type="number"
+            min={0}
+            max={10}
+            step={0.1}
+            value={form.score}
+            onChange={(e) => setForm({ ...form, score: e.target.value })}
+            placeholder="如 8.9；不填 = 不记录"
+          />
+        </div>
+      </div>
+      <div className="grid grid-cols-3 gap-4">
+        <div className="space-y-2">
+          <Label>阅读量</Label>
+          <Input
+            type="number"
+            min={0}
+            step={1}
+            value={form.reads}
+            onChange={(e) => setForm({ ...form, reads: e.target.value })}
+            placeholder="平台后台阅读数"
+          />
+        </div>
+        <div className="space-y-2">
+          <Label>评论数</Label>
+          <Input
+            type="number"
+            min={0}
+            step={1}
+            value={form.comments}
+            onChange={(e) => setForm({ ...form, comments: e.target.value })}
+            placeholder="平台后台评论数"
+          />
+        </div>
+        <div className="space-y-2">
+          <Label>收藏数</Label>
+          <Input
+            type="number"
+            min={0}
+            step={1}
+            value={form.favorites}
+            onChange={(e) => setForm({ ...form, favorites: e.target.value })}
+            placeholder="平台后台收藏数"
+          />
+        </div>
+      </div>
+      <div className="flex gap-2">
+        <Button size="sm" onClick={() => void save()}>
+          {editingId !== null ? "保存修改" : "录入"}
+        </Button>
+        <Button size="sm" variant="ghost" onClick={closeForm}>
+          取消
+        </Button>
+      </div>
+    </div>
+  );
+
+  if (items.length === 0) {
+    if (open) {
+      return (
+        <div>
+          <p className="mb-4 text-sm text-muted-foreground">录入第一条发布数据</p>
+          {formBlock}
+        </div>
+      );
+    }
+    // 空态：诚实口径——北斗不自动抓取平台数据，绝不造假数据
+    return (
+      <div className="rounded-lg border border-dashed border-input py-16 text-center">
+        <p className="mx-auto max-w-md text-sm leading-6 text-muted-foreground">
+          还没有发布数据。北斗不自动抓取平台数据，在这里手动录入平台后台的数字，记录成长轨迹。
+        </p>
+        <Button size="sm" variant="outline" className="mt-4 h-8" onClick={openCreate}>
+          <Plus className="mr-1 h-4 w-4" />
+          录入第一条
+        </Button>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      <TabHeader title="发布" count={items.length} onAdd={openCreate} addLabel="录入数据" />
+      {open && editingId === null && <div className="mb-4">{formBlock}</div>}
+      <div className="overflow-hidden rounded-lg border border-border">
+        {/* 表头（环比增量与上一条比，日期升序由后端保证） */}
+        <div className={`${gridCls} border-b border-border bg-muted/40 px-4 py-2 text-xs text-muted-foreground`}>
+          <span>日期</span>
+          <span>阅读</span>
+          <span>评论</span>
+          <span>收藏</span>
+          {showScore && <span>评分</span>}
+          <span />
+        </div>
+        {items.map((item, idx) => (
+          <div key={item.id} className="border-b border-border last:border-b-0">
+            <div className={`${gridCls} px-4 py-2.5`}>
+              <span className="text-sm tnum">{item.recorded_date}</span>
+              <DeltaCell
+                value={item.reads}
+                delta={idx > 0 ? item.reads - items[idx - 1].reads : null}
+              />
+              <DeltaCell
+                value={item.comments}
+                delta={idx > 0 ? item.comments - items[idx - 1].comments : null}
+              />
+              <DeltaCell
+                value={item.favorites}
+                delta={idx > 0 ? item.favorites - items[idx - 1].favorites : null}
+              />
+              {showScore && (
+                <span className="text-sm tnum">
+                  {item.score !== null ? `评分 ${item.score.toFixed(1)}` : "—"}
+                </span>
+              )}
+              <div className="justify-self-end">
+                <ItemMenu onEdit={() => openEdit(item)} onDelete={() => void remove(item)} />
+              </div>
+            </div>
+            {editingId === item.id && <div className="px-4 pb-3">{formBlock}</div>}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 /* ---------------- 大纲 ---------------- */
 
 function OutlineTab({ novelId }: { novelId: number }) {
@@ -1172,6 +1451,10 @@ export default function NovelSettings() {
                 <CalendarDays className="mr-1.5 h-3.5 w-3.5" />
                 排期
               </TabsTrigger>
+              <TabsTrigger value="publish">
+                <TrendingUp className="mr-1.5 h-3.5 w-3.5" />
+                发布
+              </TabsTrigger>
             </TabsList>
             <TabsContent value="outline"><OutlineTab novelId={novelId} /></TabsContent>
             <TabsContent value="characters"><CharactersTab novelId={novelId} /></TabsContent>
@@ -1182,6 +1465,7 @@ export default function NovelSettings() {
               <RevisionTab novelId={novelId} items={revisionItems} reload={loadRevisionItems} />
             </TabsContent>
             <TabsContent value="schedule"><ScheduleTab novelId={novelId} /></TabsContent>
+            <TabsContent value="publish"><PublishTab novelId={novelId} /></TabsContent>
           </Tabs>
         </div>
       </ScrollArea>

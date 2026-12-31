@@ -371,6 +371,53 @@ export const publishPlanApi = {
     ),
 };
 
+// ---------- 发布数据快照（批次五 t10） ----------
+
+/** 发布数据快照：手动录入平台后台数字，记录成长轨迹。
+ *  北斗不自动抓取平台数据（诚实口径）；列表后端已按 recorded_date 升序（旧→新），
+ *  环比增量前端相邻相减。 */
+export interface PublishSnapshot {
+  id: number;
+  /** 记录哪天的数据（YYYY-MM-DD） */
+  recorded_date: string;
+  /** 阅读量 ≥0 */
+  reads: number;
+  /** 评论数 ≥0 */
+  comments: number;
+  /** 收藏数 ≥0 */
+  favorites: number;
+  /** 评分（null = 未填；填了 0~10） */
+  score: number | null;
+}
+
+export interface PublishSnapshotIn {
+  recorded_date: string;
+  reads: number;
+  comments: number;
+  favorites: number;
+  score?: number | null;
+}
+
+/** 局部更新（PUT 只传要改的字段）；score 显式传 null = 清空评分 */
+export interface PublishSnapshotPut {
+  recorded_date?: string;
+  reads?: number;
+  comments?: number;
+  favorites?: number;
+  score?: number | null;
+}
+
+export const publishSnapshotApi = {
+  list: (novelId: number) =>
+    api.get<PublishSnapshot[]>(`/api/novels/${novelId}/settings/publish-snapshots`),
+  create: (novelId: number, data: PublishSnapshotIn) =>
+    api.post<PublishSnapshot>(`/api/novels/${novelId}/settings/publish-snapshots`, data),
+  update: (novelId: number, id: number, data: PublishSnapshotPut) =>
+    api.put<PublishSnapshot>(`/api/novels/${novelId}/settings/publish-snapshots/${id}`, data),
+  remove: (novelId: number, id: number) =>
+    api.delete<{ ok: boolean }>(`/api/novels/${novelId}/settings/publish-snapshots/${id}`),
+};
+
 /** 单章生成请求体（POST /api/ai-factory/projects/{id}/jobs/{id}/generate）。
  * 批次五 t4：resolve_foreshadowing_ids = 本章必收伏笔（设定页勾选），
  * 仅在非空时附带；缺省/空 = 后端行为与从前完全一致。 */

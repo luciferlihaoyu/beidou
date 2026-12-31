@@ -18,6 +18,7 @@ from ..models import (
     NovelTerm,
     OutlineNode,
     PublishPlan,
+    PublishSnapshot,
     RevisionItem,
     WorldviewEntry,
 )
@@ -494,6 +495,123 @@ async def check_publish_date(
         "weekday_no": weekday_no,
         "weekday_name": WEEKDAY_NAMES[weekday_no],
     }
+
+
+# ---------- 发布数据快照（批次五 t10） ----------
+
+#: 同书同日唯一冲突的统一文案（POST 撞日 / PUT 改日期撞别条共用）
+_SNAPSHOT_DAY_DUP = "当日已有记录，请在原记录上修改"
+
+
+class PublishSnapshotIn(BaseModel):
+    recorded_date: date  # pydantic 校验合法日期，非法格式 → 422
+    reads: int = Field(ge=0)
+    comments: int = Field(ge=0)
+    favorites: int = Field(ge=0)
+    score: float | None = Field(default=None, ge=0, le=10)  # 可空；填了须 0~10
+
+
+class PublishSnapshotOut(PublishSnapshotIn):
+    id: int
+
+    model_config = {"from_attributes": True}
+
+
+class PublishSnapshotPut(BaseModel):
+    """局部更新：只改显式传入的字段（model_fields_set 判定），未传保留原值（照 t8/t9）。
+
+    score 显式传 null = 清空评分（照 t9 target_words 显式 null 清空口径）。
+    """
+
+    recorded_date: date | None = None
+    reads: int | None = Field(default=None, ge=0)
+    comments: int | None = Field(default=None, ge=0)
+    favorites: int | None = Field(default=None, ge=0)
+    score: float | None = Field(default=None, ge=0, le=10)
+
+
+async def _snapshot_day_taken(
+    db: AsyncSession, novel_id: int, day: date, exclude_id: int | None = None
+) -> bool:
+    """同书同日是否已有别的记录（exclude_id 用于 PUT 排除自身）。"""
+    stmt = select(PublishSnapshot).where(
+        PublishSnapshot.novel_id == novel_id,
+        PublishSnapshot.recorded_date == day,
+    )
+    if exclude_id is not None:
+        stmt = stmt.where(PublishSnapshot.id != exclude_id)
+    result = await db.execute(stmt)
+    return result.scalars().first() is not None
+
+
+@router.get("/publish-snapshots", response_model=list[PublishSnapshotOut])
+async def list_publish_snapshots(
+    novel: Novel = Depends(get_owned_novel), db: AsyncSession = Depends(get_db)
+):
+    # recorded_date 升序（旧→新）：前端环比增量直接相邻相减，无需再排
+    result = await db.execute(
+        select(PublishSnapshot)
+        .where(PublishSnapshot.novel_id == novel.id)
+        .order_by(PublishSnapshot.recorded_date, PublishSnapshot.id)
+    )
+    return result.scalars().all()
+
+
+@router.post("/publish-snapshots", response_model=PublishSnapshotOut)
+async def create_publish_snapshot(
+    data: PublishSnapshotIn, novel: Novel = Depends(get_owned_novel), db: AsyncSession = Depends(get_db)
+):
+    # 同书同日唯一：校验在 add 之前，失败不落行（DB UniqueConstraint 只是最后防线）
+    if await _snapshot_day_taken(db, novel.id, data.recorded_date):
+        raise HTTPException(422, _SNAPSHOT_DAY_DUP)
+    item = PublishSnapshot(novel_id=novel.id, **data.model_dump())
+    db.add(item)
+    await db.commit()
+    await db.refresh(item)
+    return item
+
+
+@router.put("/publish-snapshots/{item_id}", response_model=PublishSnapshotOut)
+async def update_publish_snapshot(
+    item_id: int,
+    data: PublishSnapshotPut,
+    novel: Novel = Depends(get_owned_novel),
+    db: AsyncSession = Depends(get_db),
+):
+    item = await db.get(PublishSnapshot, item_id)
+    if item is None or item.novel_id != novel.id:
+        raise HTTPException(404, "发布记录不存在")
+    provided = data.model_fields_set
+    if "recorded_date" in provided and data.recorded_date is not None:
+        # 改日期撞同书另一条（排除自身；等于自身日期不算撞）→ 422 不落改动
+        if data.recorded_date != item.recorded_date and await _snapshot_day_taken(
+            db, novel.id, data.recorded_date, exclude_id=item.id
+        ):
+            raise HTTPException(422, _SNAPSHOT_DAY_DUP)
+        item.recorded_date = data.recorded_date
+    if "reads" in provided and data.reads is not None:
+        item.reads = data.reads
+    if "comments" in provided and data.comments is not None:
+        item.comments = data.comments
+    if "favorites" in provided and data.favorites is not None:
+        item.favorites = data.favorites
+    if "score" in provided:
+        item.score = data.score  # 显式 null = 清空评分
+    await db.commit()
+    await db.refresh(item)
+    return item
+
+
+@router.delete("/publish-snapshots/{item_id}")
+async def delete_publish_snapshot(
+    item_id: int, novel: Novel = Depends(get_owned_novel), db: AsyncSession = Depends(get_db)
+):
+    item = await db.get(PublishSnapshot, item_id)
+    if item is None or item.novel_id != novel.id:
+        raise HTTPException(404, "发布记录不存在")
+    await db.delete(item)
+    await db.commit()
+    return {"ok": True}
 
 
 # ---------- 常用词（写作用语库） ----------
