@@ -36,6 +36,10 @@ class Novel(Base):
     status: Mapped[str] = mapped_column(String(20), default="连载中")  # 连载中 / 已完结 / 暂停
     cover_color: Mapped[str] = mapped_column(String(20), default="#004EFF")
     daily_goal: Mapped[int] = mapped_column(default=0)  # 每日码字目标（0 = 不设定）
+    # 批次五 t7 创作总览仪表盘：完本目标（用户自填；NULL = 未填）。总览投影只对
+    # 双目标齐全的书计算，绝不编造预计日期。存量库经 db._migrate 的 _ensure_column 补裸 INTEGER。
+    planned_chapters: Mapped[int | None] = mapped_column(nullable=True)
+    planned_words: Mapped[int | None] = mapped_column(nullable=True)
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)
 

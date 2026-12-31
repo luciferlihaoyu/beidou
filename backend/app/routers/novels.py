@@ -20,6 +20,11 @@ class NovelIn(BaseModel):
     status: str = Field(default="连载中", max_length=20)
     cover_color: str = Field(default="#004EFF", max_length=20)
     daily_goal: int = Field(default=0, ge=0, le=1_000_000)
+    # 批次五 t7：完本目标（可选；None = 未填/清除，0 无意义故 ge=1）。
+    # ⚠️ update_novel 是全字段覆盖语义（model_dump 后逐键 setattr），漏发字段会被重置为
+    # 这里的默认值——客户端保存目标必须先 GET 全量再合并（见 OverviewCards.saveGoals）。
+    planned_chapters: int | None = Field(default=None, ge=1, le=1_000_000)
+    planned_words: int | None = Field(default=None, ge=1, le=1_000_000)
 
 
 class NovelOut(BaseModel):
@@ -31,6 +36,9 @@ class NovelOut(BaseModel):
     status: str
     cover_color: str
     daily_goal: int = 0
+    # 批次五 t7：完本目标（null = 未填）
+    planned_chapters: int | None = None
+    planned_words: int | None = None
     chapter_count: int = 0
     total_words: int = 0
     updated_at: object = None

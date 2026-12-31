@@ -203,6 +203,10 @@ async def _migrate():
         await _ensure_column(conn, "foreshadowings", "linked_character_id", "INTEGER")
         # 批次五 t6 世界观年代：worldview_entries 补 era 列（自由文本年代，"" = 未标年代）
         await _ensure_column(conn, "worldview_entries", "era", "TEXT NOT NULL DEFAULT ''")
+        # 批次五 t7 创作总览仪表盘：novels 补完本目标两列（可空裸 INTEGER，NULL = 未填；
+        # ALTER TABLE ADD COLUMN 不支持外键子句且可空列无需 DEFAULT，与 t1 foreshadowings 口径一致）
+        await _ensure_column(conn, "novels", "planned_chapters", "INTEGER")
+        await _ensure_column(conn, "novels", "planned_words", "INTEGER")
         # 章节快照/存稿点表（t4-snapshots）。CREATE TABLE IF NOT EXISTS 自身幂等。
         await conn.execute(
             text(

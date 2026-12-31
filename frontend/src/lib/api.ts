@@ -178,6 +178,10 @@ export interface Novel {
   status: string;
   cover_color: string;
   daily_goal: number;
+  /** 完本目标（t7 创作总览；null = 未填）。⚠️ PUT /api/novels/{id} 是全字段覆盖
+   * 语义——保存目标必须先 GET 全量再合并，绝不能只发这两个字段。 */
+  planned_chapters?: number | null;
+  planned_words?: number | null;
   chapter_count: number;
   total_words: number;
   updated_at: string;
@@ -189,6 +193,29 @@ export interface DailyStat {
   date: string; // YYYY-MM-DD
   words: number;
 }
+
+/** 完本预计（t7 创作总览）。仅当计划章数/字数都已填且近 7 天日均 > 0 时后端才计算。 */
+export interface OverviewProjection {
+  remaining_words: number;
+  days: number;
+  finish_date: string; // YYYY-MM-DD
+}
+
+/** GET /api/novels/{id}/stats/overview 响应（t7 创作总览仪表盘）。
+ * projection 为 null 时 projection_hint 说明原因（"数据积累中" / "日均字速不足"）。 */
+export interface OverviewStats {
+  status_groups: Record<string, number>;
+  total_words: number;
+  daily_avg_7d: number;
+  projection: OverviewProjection | null;
+  projection_hint: string | null;
+}
+
+/** 创作总览仪表盘数据（t7）。拉取失败静默降级（组件显示 "--"）。 */
+export function fetchOverviewStats(novelId: number): Promise<OverviewStats> {
+  return api.get<OverviewStats>(`/api/novels/${novelId}/stats/overview`);
+}
+
 
 export interface SearchResult {
   chapter_id: number;

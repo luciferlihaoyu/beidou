@@ -3,6 +3,7 @@ import { useParams } from "react-router";
 import { GitBranch, Landmark, MoreHorizontal, PenLine, Plus, Share2, Trash2, Users } from "lucide-react";
 import { toast } from "sonner";
 import AppShell from "@/components/AppShell";
+import OverviewCards from "@/components/OverviewCards";
 import RelationGraph from "@/components/RelationGraph";
 import {
   api,
@@ -734,6 +735,11 @@ export default function NovelSettings() {
     >
       <ScrollArea className="h-full">
         <div className="mx-auto max-w-4xl px-6 py-8">
+          {/* 创作总览仪表盘（t7）：挂在设定页顶部——纵向滚动布局天然容纳卡带，
+              且「设定完本目标」语义上属设定页；Editor 是写作工作台不占其空间 */}
+          <div className="mb-6">
+            <OverviewCards novelId={novelId} />
+          </div>
           <Tabs defaultValue="outline">
             <TabsList className="mb-6">
               <TabsTrigger value="outline">
