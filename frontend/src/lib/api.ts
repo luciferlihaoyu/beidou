@@ -301,6 +301,34 @@ export interface Foreshadowing {
   linked_character_id: number | null;
 }
 
+/** 修订校勘清单（批次五 t8）：作者逐条记录"要改什么"，勾完即了。
+ *  列表后端已按未完成在前（id 升序）、已完成沉底排序；进度 total/done 前端本地算。 */
+export interface RevisionItem {
+  id: number;
+  title: string;
+  done: boolean;
+}
+
+/** 修订清单增改请求体：POST 只收 title（done 恒 False）；PUT 局部更新（只传要改的字段） */
+export interface RevisionItemIn {
+  title: string;
+}
+export interface RevisionItemPut {
+  title?: string;
+  done?: boolean;
+}
+
+export const revisionApi = {
+  list: (novelId: number) =>
+    api.get<RevisionItem[]>(`/api/novels/${novelId}/settings/revision-items`),
+  create: (novelId: number, data: RevisionItemIn) =>
+    api.post<RevisionItem>(`/api/novels/${novelId}/settings/revision-items`, data),
+  update: (novelId: number, id: number, data: RevisionItemPut) =>
+    api.put<RevisionItem>(`/api/novels/${novelId}/settings/revision-items/${id}`, data),
+  remove: (novelId: number, id: number) =>
+    api.delete<{ ok: boolean }>(`/api/novels/${novelId}/settings/revision-items/${id}`),
+};
+
 /** 单章生成请求体（POST /api/ai-factory/projects/{id}/jobs/{id}/generate）。
  * 批次五 t4：resolve_foreshadowing_ids = 本章必收伏笔（设定页勾选），
  * 仅在非空时附带；缺省/空 = 后端行为与从前完全一致。 */

@@ -129,6 +129,22 @@ class Foreshadowing(Base):
     )
 
 
+class RevisionItem(Base):
+    """修订校勘清单（批次五 t8）：作者逐条记录"要改什么"，勾完即了。
+
+    与 Foreshadowing 同款小表形态；新表由 db.init_db 的 create_all 自动建（存量库
+    亦然——create_all 对每张表做存在性检查、缺才 CREATE TABLE），无需 _ensure_column。
+    """
+
+    __tablename__ = "revision_items"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    novel_id: Mapped[int] = mapped_column(ForeignKey("novels.id", ondelete="CASCADE"), index=True)
+    title: Mapped[str] = mapped_column(String(200))  # 要改什么
+    done: Mapped[bool] = mapped_column(default=False)  # 勾选完成
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+
 class NovelTerm(Base):
     """常用词/写作用语库：人名、地名、招式、法宝、口头禅等高频用词。
 

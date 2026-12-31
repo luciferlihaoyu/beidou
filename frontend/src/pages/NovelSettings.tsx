@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { useParams } from "react-router";
-import { GitBranch, Landmark, MoreHorizontal, PenLine, Plus, Share2, Trash2, Users } from "lucide-react";
+import { Check, GitBranch, Landmark, ListChecks, MoreHorizontal, PenLine, Plus, Share2, Trash2, Users } from "lucide-react";
 import { toast } from "sonner";
 import AppShell from "@/components/AppShell";
 import OverviewCards from "@/components/OverviewCards";
@@ -12,8 +12,10 @@ import {
   type Foreshadowing,
   type Novel,
   type OutlineNode,
+  type RevisionItem,
   type WorldviewEntry,
   listChapters,
+  revisionApi,
 } from "@/lib/api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -32,6 +34,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Progress } from "@/components/ui/progress";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   Select,
@@ -558,6 +561,129 @@ function ForeshadowingTab({ novelId }: { novelId: number }) {
   );
 }
 
+/* ---------------- 修订校勘清单（批次五 t8） ---------------- */
+
+/** Tab 徽标配色：全完成变绿（照伏笔"已回收"徽标 green 配方），进行中灰 */
+const REV_BADGE_DONE = "bg-green-500/10 text-green-600 dark:text-green-400";
+const REV_BADGE_TODO = "bg-muted text-muted-foreground";
+
+function RevisionTab({
+  novelId,
+  items,
+  reload,
+}: {
+  novelId: number;
+  items: RevisionItem[];
+  reload: () => void;
+}) {
+  const [draft, setDraft] = useState("");
+
+  // 进度统计本地算（响应保持纯列表，与伏笔/世界观端点形状一致）
+  const doneCount = items.filter((i) => i.done).length;
+  const total = items.length;
+  const allDone = total > 0 && doneCount === total;
+  const pct = total === 0 ? 0 : Math.round((doneCount / total) * 100);
+
+  async function add() {
+    const title = draft.trim();
+    if (!title) return toast.error("请填写要修订的内容");
+    try {
+      await revisionApi.create(novelId, { title });
+      setDraft("");
+      reload();
+    } catch (e) {
+      toast.error((e as Error).message);
+    }
+  }
+
+  async function toggle(item: RevisionItem) {
+    try {
+      await revisionApi.update(novelId, item.id, { done: !item.done });
+      reload();
+    } catch (e) {
+      toast.error((e as Error).message);
+    }
+  }
+
+  async function remove(item: RevisionItem) {
+    if (!window.confirm(`删除修订项「${item.title}」？`)) return;
+    try {
+      await revisionApi.remove(novelId, item.id);
+      reload();
+    } catch (e) {
+      toast.error((e as Error).message);
+    }
+  }
+
+  return (
+    <div>
+      {/* 顶部进度条：done/total 百分比；全完成 100% 变绿 */}
+      <div className="mb-4">
+        <div className="mb-1.5 flex items-center justify-between text-xs text-muted-foreground">
+          <span>修订进度</span>
+          <span className="tnum">
+            {doneCount}/{total}
+            {allDone && " · 全部完成"}
+          </span>
+        </div>
+        <Progress value={pct} className={allDone ? "[&>div]:bg-green-500" : undefined} />
+      </div>
+
+      {/* 输入框 + 添加钮（回车可提交） */}
+      <div className="mb-4 flex gap-2">
+        <Input
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") void add();
+          }}
+          placeholder="要改什么？如：第三章时间线前后矛盾"
+          maxLength={200}
+        />
+        <Button size="sm" variant="outline" className="h-8 shrink-0" onClick={() => void add()}>
+          <Plus className="mr-1 h-4 w-4" />
+          添加
+        </Button>
+      </div>
+
+      {items.length === 0 ? (
+        <EmptyHint text="把要修订的地方记成清单，逐条勾掉" />
+      ) : (
+        <div className="space-y-2">
+          {items.map((item) => (
+            <div
+              key={item.id}
+              className={`flex items-center gap-3 rounded-lg border border-border bg-card px-4 py-3 ${
+                item.done ? "opacity-60" : ""
+              }`}
+            >
+              <button
+                onClick={() => void toggle(item)}
+                aria-label={item.done ? "标记为未完成" : "标记为已完成"}
+                className={`flex h-5 w-5 shrink-0 items-center justify-center rounded border transition-colors ${
+                  item.done
+                    ? "border-green-500 bg-green-500 text-white"
+                    : "border-muted-foreground/40 hover:border-primary"
+                }`}
+              >
+                {item.done && <Check className="h-3.5 w-3.5" />}
+              </button>
+              <span className={`flex-1 text-sm ${item.done ? "line-through" : ""}`}>{item.title}</span>
+              <button
+                onClick={() => void remove(item)}
+                className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-destructive"
+                title="删除"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /* ---------------- 大纲 ---------------- */
 
 function OutlineTab({ novelId }: { novelId: number }) {
@@ -718,6 +844,17 @@ export default function NovelSettings() {
   const { id } = useParams<{ id: string }>();
   const novelId = Number(id);
   const [novel, setNovel] = useState<Novel | null>(null);
+  // 修订清单数据提升到页面层（t8）：Tab 标题徽标与 Tab 内进度条共用同一份，
+  // 任何增删改后 reload 同时刷新徽标
+  const [revisionItems, setRevisionItems] = useState<RevisionItem[]>([]);
+  const loadRevisionItems = useCallback(() => {
+    revisionApi.list(novelId).then(setRevisionItems).catch((e) => toast.error(e.message));
+  }, [novelId]);
+  useEffect(loadRevisionItems, [loadRevisionItems]);
+
+  const revDone = revisionItems.filter((i) => i.done).length;
+  const revTotal = revisionItems.length;
+  const revAllDone = revTotal > 0 && revDone === revTotal;
 
   useEffect(() => {
     api.get<Novel>(`/api/novels/${novelId}`).then(setNovel).catch((e) => toast.error(e.message));
@@ -762,12 +899,25 @@ export default function NovelSettings() {
                 <GitBranch className="mr-1.5 h-3.5 w-3.5 rotate-180" />
                 伏笔
               </TabsTrigger>
+              <TabsTrigger value="revision">
+                <ListChecks className="mr-1.5 h-3.5 w-3.5" />
+                修订
+                {revTotal > 0 && (
+                  <span className={`ml-1.5 rounded px-1.5 py-0.5 text-[11px] tnum ${revAllDone ? REV_BADGE_DONE : REV_BADGE_TODO}`}>
+                    {revAllDone && <Check className="mr-0.5 inline h-3 w-3 align-[-1px]" />}
+                    {revDone}/{revTotal}
+                  </span>
+                )}
+              </TabsTrigger>
             </TabsList>
             <TabsContent value="outline"><OutlineTab novelId={novelId} /></TabsContent>
             <TabsContent value="characters"><CharactersTab novelId={novelId} /></TabsContent>
             <TabsContent value="relations"><RelationGraph novelId={novelId} /></TabsContent>
             <TabsContent value="worldview"><WorldviewTab novelId={novelId} /></TabsContent>
             <TabsContent value="foreshadowing"><ForeshadowingTab novelId={novelId} /></TabsContent>
+            <TabsContent value="revision">
+              <RevisionTab novelId={novelId} items={revisionItems} reload={loadRevisionItems} />
+            </TabsContent>
           </Tabs>
         </div>
       </ScrollArea>

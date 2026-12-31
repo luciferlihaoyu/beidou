@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..db import get_db
 from ..deps import get_owned_novel
-from ..models import Chapter, Character, Foreshadowing, Novel, NovelTerm, OutlineNode, WorldviewEntry
+from ..models import Chapter, Character, Foreshadowing, Novel, NovelTerm, OutlineNode, RevisionItem, WorldviewEntry
 
 logger = logging.getLogger("beidou.settings")
 
@@ -300,6 +300,80 @@ async def delete_foreshadowing(
             )
     except Exception as exc:  # noqa: BLE001  P0-1 同步加固：失败记日志，不阻断删除
         logger.error("废纸篓归档失败 kind=foreshadow novel=%s item_id=%s: %s", novel.id, item_id, exc)
+    await db.delete(item)
+    await db.commit()
+    return {"ok": True}
+
+
+# ---------- 修订校勘清单（批次五 t8） ----------
+
+class RevisionItemIn(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    # 故意不收 done 字段：创建即待办（恒 False），防入参伪造初始状态
+
+
+class RevisionItemOut(RevisionItemIn):
+    id: int
+    done: bool
+
+    model_config = {"from_attributes": True}
+
+
+class RevisionItemPut(BaseModel):
+    """局部更新：只改显式传入的字段（model_fields_set 判定），未传保留原值。"""
+
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    done: bool | None = None
+
+
+@router.get("/revision-items", response_model=list[RevisionItemOut])
+async def list_revision_items(novel: Novel = Depends(get_owned_novel), db: AsyncSession = Depends(get_db)):
+    # 未完成在前（id 升序）、已完成沉底（id 升序）：SQLite 里 FALSE(0) < TRUE(1)，
+    # 一条 order_by(done, id) 即完成分组；进度统计 total/done_count 由前端本地算——
+    # 响应保持纯列表，与伏笔/世界观等既有端点形状一致
+    result = await db.execute(
+        select(RevisionItem)
+        .where(RevisionItem.novel_id == novel.id)
+        .order_by(RevisionItem.done, RevisionItem.id)
+    )
+    return result.scalars().all()
+
+
+@router.post("/revision-items", response_model=RevisionItemOut)
+async def create_revision_item(
+    data: RevisionItemIn, novel: Novel = Depends(get_owned_novel), db: AsyncSession = Depends(get_db)
+):
+    item = RevisionItem(novel_id=novel.id, title=data.title, done=False)
+    db.add(item)
+    await db.commit()
+    await db.refresh(item)
+    return item
+
+
+@router.put("/revision-items/{item_id}", response_model=RevisionItemOut)
+async def update_revision_item(
+    item_id: int, data: RevisionItemPut, novel: Novel = Depends(get_owned_novel), db: AsyncSession = Depends(get_db)
+):
+    item = await db.get(RevisionItem, item_id)
+    if item is None or item.novel_id != novel.id:
+        raise HTTPException(404, "修订项不存在")
+    provided = data.model_fields_set
+    if "title" in provided and data.title is not None:
+        item.title = data.title
+    if "done" in provided and data.done is not None:
+        item.done = data.done
+    await db.commit()
+    await db.refresh(item)
+    return item
+
+
+@router.delete("/revision-items/{item_id}")
+async def delete_revision_item(
+    item_id: int, novel: Novel = Depends(get_owned_novel), db: AsyncSession = Depends(get_db)
+):
+    item = await db.get(RevisionItem, item_id)
+    if item is None or item.novel_id != novel.id:
+        raise HTTPException(404, "修订项不存在")
     await db.delete(item)
     await db.commit()
     return {"ok": True}
