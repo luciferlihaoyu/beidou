@@ -23,6 +23,7 @@ import re
 from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
@@ -55,6 +56,7 @@ from ..models import (
     AiProject,
     Chapter,
     Character,
+    Foreshadowing,
     IntegrationConfig,
     Novel,
     User,
@@ -2085,6 +2087,7 @@ async def _assemble_context(
     db: AsyncSession,
     include_skill: bool = True,
     wire_sink: list | None = None,
+    must_resolve: list | None = None,
 ) -> str:
     """上下文预算制组装（§3.1）：立项 + 状态文件三件套 + 角色卡 + 最近 N 章 + 本章任务。"""
     parts = [f"作品：《{novel.title}》"]
@@ -2224,6 +2227,17 @@ async def _assemble_context(
         # 未来第四条路径不可能漏接。_save_job_wire 绝不抛、不 commit，
         # 沿用调用方函数里已有的提交路径。
         _save_job_wire(job, skill_records)
+    # 批次五 t4：本章必收伏笔注入——位置在该书上下文之后、正文指令（task）之前，
+    # 指令贴近生成点遵从率最高。缺省 None 与空列表都不注入：夜跑（nightly）/批量
+    # （batch）/分段接力（chapter_stages）按位置调用不传此参，行为与从前完全一致；
+    # 必收项只有 UI 逐章生成有勾选入口，天然不该出现在无人值守路径上。
+    if must_resolve:
+        lines = ["本章必须回收以下伏笔（务必在正文中自然揭开，不要生硬）："]
+        for i, fs in enumerate(must_resolve, 1):
+            lines.append(f"{i}. 《{fs.title}》：{fs.content}")
+            if fs.resolution_note:
+                lines.append(f"   推进备注：{fs.resolution_note}")
+        parts.append("\n".join(lines))
     task = f"现在请写{chapter_display_title(chapter.title, number)}。"
     if job.outline:
         task += f"\n本章大纲：{job.outline}"
@@ -2294,6 +2308,9 @@ async def _ensure_min_words(
 
 class GenerateIn(BaseModel):
     instruction: str = Field(default="", max_length=500)  # 重写指示（整章重生成时注入）
+    # 批次五 t4：本章必收伏笔的 id 集合（前端「本章回收伏笔」勾选区随生成请求携带）。
+    # 缺省 / 空列表 = 行为与从前完全一致（向后兼容）；上限 10 与上下文注入面一致。
+    resolve_foreshadowing_ids: list[int] = Field(default_factory=list, max_length=10)
 
 
 @router.post("/projects/{project_id}/jobs/{job_id}/generate")
@@ -2326,6 +2343,21 @@ async def generate_chapter(
     chapter = await ensure_chapter_in_project(p, job.chapter_id, db)  # u0a：共享归属入口
     novel = await db.get(Novel, p.novel_id)
     assert novel is not None
+
+    # 批次五 t4：本章必收伏笔——校验与取数都放在 SSE 流开之前（HTTPException 422
+    # 与本端点既有守卫同一风格、同一返回路径，绝不把半截流丢给前端）。查出的行当场
+    # 抽成纯值 SimpleNamespace 闭包携带（FIX-3：响应体阶段不许再碰请求级会话）。
+    # 内容**不截断**：必收项区别于普通未回收列表的 120 字截断，模型要看到完整原文。
+    must_resolve: list[SimpleNamespace] = []
+    for fid in data.resolve_foreshadowing_ids if data else []:
+        fs = await db.get(Foreshadowing, fid)
+        if fs is None:
+            raise HTTPException(422, f"伏笔不存在：id={fid}，请刷新设定页后重试")
+        if fs.novel_id != novel.id:
+            raise HTTPException(422, f"伏笔 id={fid}（{fs.title}）不属于本书，不能安排在本章回收")
+        must_resolve.append(
+            SimpleNamespace(title=fs.title, content=fs.content, resolution_note=fs.resolution_note)
+        )
 
     from .ai import _stream_openai
 
@@ -2370,7 +2402,15 @@ async def generate_chapter(
                 raise HTTPException(404, "生成准备阶段：项目/章节/任务已不存在（可能刚被删除）")
             config = await _pick_config(user, s, proj.chapter_llm)
             config_box.append(config)  # FIX-8A：补足轮复用本配置
-            context = await _assemble_context(proj, novel_row, chapter_row, job_row, s)
+            # t4：must_resolve 由端点守卫段校验后以纯值闭包传入（流内不碰请求级会话）。
+            # 空列表走**原调用形状**（不传关键字）：调用点本身向后兼容——既有测试替身
+            # 与夜跑/批量等按位置调用方对新增参数零感知，空路径连关键字都不出现。
+            if must_resolve:
+                context = await _assemble_context(
+                    proj, novel_row, chapter_row, job_row, s, must_resolve=must_resolve
+                )
+            else:
+                context = await _assemble_context(proj, novel_row, chapter_row, job_row, s)
             if instruction:
                 context += f"\n\n【作者重写指示（最高优先级，务必遵守）】\n{instruction}"
 

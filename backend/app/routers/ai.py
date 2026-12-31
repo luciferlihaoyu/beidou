@@ -746,7 +746,14 @@ async def _novel_context(novel: Novel, db: AsyncSession, chapter_id: int | None 
         )
     ).scalars().all()
     if fss:
-        parts.append("未回收伏笔：" + "；".join(f.title for f in fss))
+        # 批次五 t4 上下文升级：仅标题 → 「标题（埋于第N章）：内容前120字」。
+        # N 取冗余章号 planted_chapter_no（None = 未挂章，不写埋于段）；
+        # status != 已回收 与 limit 10 口径不变。
+        def _fmt_fs(f: Foreshadowing) -> str:
+            head = f"{f.title}（埋于第{f.planted_chapter_no}章）：" if f.planted_chapter_no else f"{f.title}："
+            return head + (f.content or "")[:120]
+
+        parts.append("未回收伏笔：" + "；".join(_fmt_fs(f) for f in fss))
 
     if chapter_id:
         chapter = await db.get(Chapter, chapter_id)

@@ -272,6 +272,14 @@ export interface Foreshadowing {
   linked_character_id: number | null;
 }
 
+/** 单章生成请求体（POST /api/ai-factory/projects/{id}/jobs/{id}/generate）。
+ * 批次五 t4：resolve_foreshadowing_ids = 本章必收伏笔（设定页勾选），
+ * 仅在非空时附带；缺省/空 = 后端行为与从前完全一致。 */
+export interface ChapterGenRequestBody {
+  instruction?: string;
+  resolve_foreshadowing_ids?: number[];
+}
+
 export interface OutlineNode {
   id: number;
   parent_id: number | null;

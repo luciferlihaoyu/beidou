@@ -23,7 +23,7 @@ import {
   AlertTriangle,
   Unlock,
 } from "lucide-react";
-import { aiFactoryApi, aiFactoryBg, aiFactoryFailApi, aiFactoryM2, aiFactoryM3, aiFactoryM6, aiFactoryM7, aiFactoryM9, streamPost, downloadDeaiReport, type AiChapterJob, type AiProject, type BgBatchStatus, type HookAlert } from "@/lib/api";
+import { aiFactoryApi, aiFactoryBg, aiFactoryFailApi, aiFactoryM2, aiFactoryM3, aiFactoryM6, aiFactoryM7, aiFactoryM9, api, streamPost, downloadDeaiReport, type AiChapterJob, type AiProject, type BgBatchStatus, type ChapterGenRequestBody, type Foreshadowing, type HookAlert } from "@/lib/api";
 import { M3Toolbar, RetentionPanel } from "@/components/FactoryM3";
 import FailureDiagnoseDialog from "@/components/FailureDiagnoseDialog";
 import { Button } from "@/components/ui/button";
@@ -65,6 +65,19 @@ export default function ChapterGenPanel({
   const [rewriteJob, setRewriteJob] = useState<AiChapterJob | null>(null);
   const [revising, setRevising] = useState(false);
   const [hookAlerts, setHookAlerts] = useState<HookAlert[]>([]);
+
+  // ---------- t4 本章回收伏笔：默认折叠、不勾选对生成零影响 ----------
+  const [fsList, setFsList] = useState<Foreshadowing[]>([]);
+  const [fsIds, setFsIds] = useState<Set<number>>(new Set());
+  const loadFs = useCallback(() => {
+    if (project.novel_id == null) return;
+    api
+      .get<Foreshadowing[]>(`/api/novels/${project.novel_id}/settings/foreshadowings`)
+      .then((rows) => setFsList(rows.filter((f) => f.status !== "已回收")))
+      // 伏笔勾选是可选增强：拉取失败静默跳过，绝不阻塞生成面板
+      .catch(() => {});
+  }, [project.novel_id]);
+  useEffect(loadFs, [loadFs]);
 
   const loadHookAlerts = useCallback(() => {
     aiFactoryM7.hookAlerts(project.id).then((r) => setHookAlerts(r.alerts)).catch(() => {});
@@ -161,9 +174,12 @@ export default function ChapterGenPanel({
     setRestoredDraft(false); // 点生成 = 明确覆盖：草稿恢复标记一并清掉
     setGenBusy(true);
     setWaitingFirstToken(false);
+    // t4：勾选了必收伏笔才随请求附带 id 集合——不勾选时请求体与从前完全一致
+    const genBody: ChapterGenRequestBody = { instruction };
+    if (fsIds.size > 0) genBody.resolve_foreshadowing_ids = [...fsIds];
     streamPost(
       `/api/ai-factory/projects/${project.id}/jobs/${job.id}/generate`,
-      { instruction },
+      genBody,
       (chunk) => {
         if (chunk.length > 0) setWaitingFirstToken(false);
         setGenOutput((prev) => prev + chunk);
@@ -179,6 +195,10 @@ export default function ChapterGenPanel({
         if (stage === "connected") setWaitingFirstToken(true);
       }
     )
+      // t4：勾选过必收伏笔才提醒——提示去设定页把状态改成「已回收」，闭环台账
+      .then(() => {
+        if (fsIds.size > 0) toast.success("本章涉及伏笔回收，写完记得去设定页标记已回收");
+      })
       // 零内容/被切断/后端报错都由 streamPost 统一抛错走 catch——
       // 单一真相来源，面板不再自己判定（否则两处文案会各自漂移）。
       .catch((e) => {
@@ -588,6 +608,38 @@ export default function ChapterGenPanel({
               )}
             </div>
           </div>
+        )}
+        {/* t4 本章回收伏笔：默认折叠（原生 details），不勾选对生成流程零影响 */}
+        {fsList.length > 0 && (
+          <details className="text-xs text-muted-foreground">
+            <summary className="cursor-pointer hover:text-foreground">
+              本章回收伏笔 · 已选 {fsIds.size}/{fsList.length}（勾选后随本章生成注入「必收」指令）
+            </summary>
+            <div className="mt-1.5 space-y-1">
+              {fsList.map((f) => (
+                <label
+                  key={f.id}
+                  className="flex cursor-pointer items-center gap-2 rounded bg-muted/40 px-2 py-1 leading-5"
+                >
+                  <input
+                    type="checkbox"
+                    className="h-3.5 w-3.5 shrink-0 accent-primary"
+                    checked={fsIds.has(f.id)}
+                    onChange={(e) => {
+                      const next = new Set(fsIds);
+                      if (e.target.checked) next.add(f.id);
+                      else next.delete(f.id);
+                      setFsIds(next);
+                    }}
+                  />
+                  <span className="font-medium text-foreground/80">《{f.title}》</span>
+                  {f.planted_chapter_no != null && (
+                    <span className="text-muted-foreground">第{f.planted_chapter_no}章</span>
+                  )}
+                </label>
+              ))}
+            </div>
+          </details>
         )}
         {project.global_summary && (
           <details className="mt-2 text-xs text-muted-foreground">
