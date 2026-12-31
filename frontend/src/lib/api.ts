@@ -262,6 +262,14 @@ export interface Foreshadowing {
   title: string;
   content: string;
   status: string;
+  /** 批次五 t2：埋设章节锚点（章节 id；null = 未挂章） */
+  planted_chapter_id: number | null;
+  /** 冗余章号（显示/排序用；口径 = Chapter.number 全书连续序号，选中章节时前端写入） */
+  planted_chapter_no: number | null;
+  /** 推进备注 */
+  resolution_note: string;
+  /** 关联人物 id（null = 不关联） */
+  linked_character_id: number | null;
 }
 
 export interface OutlineNode {

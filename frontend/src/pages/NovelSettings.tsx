@@ -7,10 +7,12 @@ import RelationGraph from "@/components/RelationGraph";
 import {
   api,
   type Character,
+  type Chapter,
   type Foreshadowing,
   type Novel,
   type OutlineNode,
   type WorldviewEntry,
+  listChapters,
 } from "@/lib/api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -253,22 +255,116 @@ function WorldviewTab({ novelId }: { novelId: number }) {
 
 /* ---------------- 伏笔 ---------------- */
 
+/** 筛选 chips 档位（含"全部"） */
+const FS_FILTERS = ["全部", "未回收", "进行中", "已回收"];
+
+/** 状态徽标配色（amber/green 照 Factory.tsx 配方；“进行中=蓝”为本面板自选，Factory 无此色） */
+const FS_STATUS_BADGE: Record<string, string> = {
+  未回收: "bg-amber-500/10 text-amber-600 dark:text-amber-400",
+  进行中: "bg-blue-500/10 text-blue-600 dark:text-blue-400",
+  已回收: "bg-green-500/10 text-green-600 dark:text-green-400",
+};
+
+/** Select 的空值哨兵：radix SelectItem 的 value 只接受 string，null 走哨兵值 */
+const FS_SELECT_NONE = "none";
+
+/** 保存伏笔的请求体。PUT 语义：这 4 个新字段显式传 null = 清空、不传 = 保留原值，
+ *  所以保存时总是把 4 个字段全部带上（null 也显式传）。 */
+interface ForeshadowingPayload {
+  title: string;
+  content: string;
+  status: string;
+  planted_chapter_id: number | null;
+  planted_chapter_no: number | null;
+  resolution_note: string;
+  linked_character_id: number | null;
+}
+
 function ForeshadowingTab({ novelId }: { novelId: number }) {
   const [items, setItems] = useState<Foreshadowing[]>([]);
+  const [chapters, setChapters] = useState<Chapter[]>([]);
+  const [characters, setCharacters] = useState<Character[]>([]);
+  const [filter, setFilter] = useState<string>("全部");
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState<Foreshadowing | null>(null);
-  const [form, setForm] = useState({ title: "", content: "", status: "未回收" });
+  const [form, setForm] = useState<ForeshadowingPayload>({
+    title: "",
+    content: "",
+    status: "未回收",
+    planted_chapter_id: null,
+    planted_chapter_no: null,
+    resolution_note: "",
+    linked_character_id: null,
+  });
 
   const load = useCallback(() => {
     api.get<Foreshadowing[]>(`/api/novels/${novelId}/settings/foreshadowings`).then(setItems).catch((e) => toast.error(e.message));
   }, [novelId]);
   useEffect(load, [load]);
 
+  // 章节下拉数据源：照抄项目现成的 listChapters（埋设章节选项按全书章号升序）
+  useEffect(() => {
+    listChapters(novelId)
+      .then((list) => setChapters([...list].sort((a, b) => a.number - b.number)))
+      .catch((e) => toast.error(e.message));
+  }, [novelId]);
+  // 人物下拉数据源：照抄 CharactersTab 的现成加载方式
+  useEffect(() => {
+    api.get<Character[]>(`/api/novels/${novelId}/settings/characters`).then(setCharacters).catch((e) => toast.error(e.message));
+  }, [novelId]);
+
+  const counts: Record<string, number> = {
+    全部: items.length,
+    未回收: items.filter((i) => i.status === "未回收").length,
+    进行中: items.filter((i) => i.status === "进行中").length,
+    已回收: items.filter((i) => i.status === "已回收").length,
+  };
+  const visible = filter === "全部" ? items : items.filter((i) => i.status === filter);
+
+  function openDialog(item: Foreshadowing | null) {
+    setEditing(item);
+    setForm(
+      item
+        ? {
+            title: item.title,
+            content: item.content,
+            status: item.status,
+            planted_chapter_id: item.planted_chapter_id ?? null,
+            planted_chapter_no: item.planted_chapter_no ?? null,
+            resolution_note: item.resolution_note ?? "",
+            linked_character_id: item.linked_character_id ?? null,
+          }
+        : {
+            title: "",
+            content: "",
+            status: "未回收",
+            planted_chapter_id: null,
+            planted_chapter_no: null,
+            resolution_note: "",
+            linked_character_id: null,
+          }
+    );
+    setOpen(true);
+  }
+
+  /** 选中章节时把该书的全书章号（Chapter.number）写入冗余字段 planted_chapter_no；
+   *  选"未挂章"则两者一起清空。 */
+  function pickChapter(value: string) {
+    if (value === FS_SELECT_NONE) {
+      setForm({ ...form, planted_chapter_id: null, planted_chapter_no: null });
+      return;
+    }
+    const ch = chapters.find((c) => String(c.id) === value);
+    setForm({ ...form, planted_chapter_id: ch ? ch.id : null, planted_chapter_no: ch ? ch.number : null });
+  }
+
   async function save() {
     if (!form.title.trim()) return toast.error("请填写标题");
+    // 后端 PUT 语义要求显式传 null 才清空：4 个新字段总是全量带上（null 也显式传）
+    const payload: ForeshadowingPayload = { ...form, title: form.title.trim() };
     try {
-      if (editing) await api.put(`/api/novels/${novelId}/settings/foreshadowings/${editing.id}`, form);
-      else await api.post(`/api/novels/${novelId}/settings/foreshadowings`, form);
+      if (editing) await api.put(`/api/novels/${novelId}/settings/foreshadowings/${editing.id}`, payload);
+      else await api.post(`/api/novels/${novelId}/settings/foreshadowings`, payload);
       setOpen(false);
       load();
     } catch (e) {
@@ -276,28 +372,49 @@ function ForeshadowingTab({ novelId }: { novelId: number }) {
     }
   }
 
-  const statusColor: Record<string, string> = {
-    未回收: "border-primary/40 text-primary",
-    进行中: "border-amber-500/50 text-amber-600",
-    已回收: "border-border text-muted-foreground",
-  };
-
   return (
     <div>
-      <TabHeader title="伏笔" count={items.length} onAdd={() => { setEditing(null); setForm({ title: "", content: "", status: "未回收" }); setOpen(true); }} />
-      {items.length === 0 ? (
-        <EmptyHint text="埋下的伏笔记在这里，别忘回收" />
+      <TabHeader title="伏笔" count={items.length} onAdd={() => openDialog(null)} />
+
+      {/* 状态筛选 chips */}
+      <div className="mb-3 flex flex-wrap gap-1.5">
+        {FS_FILTERS.map((f) => (
+          <button
+            key={f}
+            onClick={() => setFilter(f)}
+            className={`rounded-full border px-2.5 py-0.5 text-xs transition-colors ${
+              filter === f
+                ? "border-primary bg-primary text-primary-foreground"
+                : "border-border text-muted-foreground hover:bg-muted"
+            }`}
+          >
+            {f}
+            <span className="ml-1 tnum">{counts[f] ?? 0}</span>
+          </button>
+        ))}
+      </div>
+
+      {visible.length === 0 ? (
+        <EmptyHint text={items.length === 0 ? "埋下的伏笔记在这里，别忘回收" : "该状态下暂无伏笔"} />
       ) : (
         <div className="space-y-2">
-          {items.map((f) => (
-            <div key={f.id} className="rounded-lg border border-border bg-card p-4">
+          {visible.map((f) => (
+            <div
+              key={f.id}
+              className={`rounded-lg border border-border bg-card p-4 ${f.status === "已回收" ? "opacity-60" : ""}`}
+            >
               <div className="flex items-start justify-between">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <span className="font-medium">{f.title}</span>
-                  <span className={`rounded border px-1.5 py-0.5 text-[11px] ${statusColor[f.status] ?? ""}`}>{f.status}</span>
+                  <span className={`rounded px-1.5 py-0.5 text-[11px] ${FS_STATUS_BADGE[f.status] ?? ""}`}>{f.status}</span>
+                  {f.planted_chapter_no !== null ? (
+                    <span className="rounded border border-border px-1.5 py-0.5 text-[11px] tnum">第{f.planted_chapter_no}章</span>
+                  ) : (
+                    <span className="rounded border border-border px-1.5 py-0.5 text-[11px] text-muted-foreground">未挂章</span>
+                  )}
                 </div>
                 <ItemMenu
-                  onEdit={() => { setEditing(f); setForm({ title: f.title, content: f.content, status: f.status }); setOpen(true); }}
+                  onEdit={() => openDialog(f)}
                   onDelete={async () => {
                     if (window.confirm(`删除伏笔「${f.title}」？`)) {
                       await api.delete(`/api/novels/${novelId}/settings/foreshadowings/${f.id}`);
@@ -307,6 +424,11 @@ function ForeshadowingTab({ novelId }: { novelId: number }) {
                 />
               </div>
               {f.content && <p className="mt-1.5 whitespace-pre-wrap text-sm leading-6 text-muted-foreground">{f.content}</p>}
+              {f.resolution_note && (
+                <p className="mt-1.5 truncate text-xs text-muted-foreground" title={f.resolution_note}>
+                  推进：{f.resolution_note}
+                </p>
+              )}
             </div>
           ))}
         </div>
@@ -331,9 +453,45 @@ function ForeshadowingTab({ novelId }: { novelId: number }) {
                 <Input value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} />
               </div>
             </div>
+            <div className="grid grid-cols-2 gap-4">
+              <div className="space-y-2">
+                <Label>埋设章节</Label>
+                <Select
+                  value={form.planted_chapter_id === null ? FS_SELECT_NONE : String(form.planted_chapter_id)}
+                  onValueChange={pickChapter}
+                >
+                  <SelectTrigger><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value={FS_SELECT_NONE}>未挂章</SelectItem>
+                    {chapters.map((c) => (
+                      <SelectItem key={c.id} value={String(c.id)}>{c.display_title}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-2">
+                <Label>关联人物</Label>
+                <Select
+                  value={form.linked_character_id === null ? FS_SELECT_NONE : String(form.linked_character_id)}
+                  onValueChange={(v) => setForm({ ...form, linked_character_id: v === FS_SELECT_NONE ? null : Number(v) })}
+                >
+                  <SelectTrigger><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value={FS_SELECT_NONE}>不关联</SelectItem>
+                    {characters.map((c) => (
+                      <SelectItem key={c.id} value={String(c.id)}>{c.name}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
             <div className="space-y-2">
               <Label>伏笔内容与回收计划</Label>
               <Textarea rows={4} value={form.content} onChange={(e) => setForm({ ...form, content: e.target.value })} />
+            </div>
+            <div className="space-y-2">
+              <Label>推进备注</Label>
+              <Textarea rows={2} value={form.resolution_note} onChange={(e) => setForm({ ...form, resolution_note: e.target.value })} placeholder="伏笔最新推进到哪里…" />
             </div>
           </div>
           <DialogFooter><Button onClick={() => void save()}>保存</Button></DialogFooter>
