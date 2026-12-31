@@ -112,6 +112,15 @@ class Foreshadowing(Base):
     content: Mapped[str] = mapped_column(Text, default="")
     status: Mapped[str] = mapped_column(String(20), default="未回收")  # 未回收 / 进行中 / 已回收
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    # 批次五 t1 伏笔强化四列：埋设章节锚点 + 冗余章号 + 推进备注 + 关联人物，为面板与生成联动供数
+    planted_chapter_id: Mapped[int | None] = mapped_column(
+        ForeignKey("chapters.id", ondelete="SET NULL"), nullable=True
+    )
+    planted_chapter_no: Mapped[int | None] = mapped_column(nullable=True)  # 冗余章号（显示用，不设外键）
+    resolution_note: Mapped[str] = mapped_column(Text, default="")  # 推进备注
+    linked_character_id: Mapped[int | None] = mapped_column(
+        ForeignKey("characters.id", ondelete="SET NULL"), nullable=True
+    )
 
 
 class NovelTerm(Base):

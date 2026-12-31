@@ -194,6 +194,13 @@ async def _migrate():
         await _ensure_column(conn, "ai_projects", "deconstruct_text", "TEXT NOT NULL DEFAULT ''")
         await _ensure_column(conn, "ai_projects", "deconstruct_hint", "VARCHAR(200) NOT NULL DEFAULT ''")
         await _ensure_column(conn, "ai_projects", "deconstruct_draft_json", "TEXT NOT NULL DEFAULT ''")
+        # 批次五 t1 伏笔强化：foreshadowings 补 4 列（模型层外键由 create_all 建表自带；
+        # 存量库 ALTER TABLE ADD COLUMN 不支持外键子句，用普通类型——可空列裸 INTEGER，
+        # NOT NULL 列照现有条目带 DEFAULT，与 models.py 对齐）
+        await _ensure_column(conn, "foreshadowings", "planted_chapter_id", "INTEGER")
+        await _ensure_column(conn, "foreshadowings", "planted_chapter_no", "INTEGER")
+        await _ensure_column(conn, "foreshadowings", "resolution_note", "TEXT NOT NULL DEFAULT ''")
+        await _ensure_column(conn, "foreshadowings", "linked_character_id", "INTEGER")
         # 章节快照/存稿点表（t4-snapshots）。CREATE TABLE IF NOT EXISTS 自身幂等。
         await conn.execute(
             text(
