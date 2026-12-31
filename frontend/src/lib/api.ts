@@ -453,6 +453,8 @@ export interface Snapshot {
 
 export interface SnapshotDetail extends Snapshot {
   content: string;
+  /** 后端从章节 HTML 派生的纯文本（只读预览/diff 用，绝不当 HTML 注入） */
+  content_text: string;
 }
 
 export interface SnapshotRestoreResult {

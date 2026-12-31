@@ -16,12 +16,25 @@ from .. import llm_timeouts
 from ..db import get_db
 from ..deps import get_current_user, get_default_ai_config, get_owned_novel
 from ..models import IntegrationConfig, LibraryFolder, LibraryItem, Novel, User
+from ..url_guard import UrlGuardError, ensure_public_http_url_async
 
 router = APIRouter(prefix="/api/library", tags=["library"])
 
 logger = logging.getLogger("beidou.library")
 
 UPLOAD_MAX_SIZE = 20 * 1024 * 1024  # 单个文件 20MB
+
+# 尺寸审计（F-57b80c1beb）：单请求文件数上限。文件数不设界时，一次 multipart
+# 可以让解析 + 入库 + FTS 同步串成无界长事务，把请求和共享库一起拖住。
+UPLOAD_MAX_FILES = 10
+
+# 尺寸审计（F-bcd6ddb1c3）：docx 解压 word/document.xml 的膨胀上限。docx 是
+# zip：20MB 的压缩包理论上能自解压出几十 GB（zip bomb）。正常一本书的
+# document.xml 远低于 100MB，超限即拒。双保险 = central directory 声明值预检
+# （file_size 可伪造，但声明超限的连一个字节都不解压）+ 分块读取累计计数兜底。
+DOCX_XML_MAX_BYTES = 100 * 1024 * 1024
+#: 流式分块读取的步长（上传体与 zip 条目共用）
+_READ_CHUNK_BYTES = 1024 * 1024
 
 
 # ---------- 作用域校验 ----------
@@ -250,13 +263,25 @@ async def update_item(
         setattr(item, key, value)
 
     if str(item.xj_doc_id or "").strip() and content_changed:
-        item.xj_local_dirty = True
-        config = await _xj_sync_config(user, db)
-        if config is not None and config.xj_sync_enabled:
-            # 后台任务自建 session（仿 t3 定稿钩子），失败静默——绝不拖慢/搞崩这次保存
-            from ..xj_sync import push_after_save
+        # t4-xjsync-owner（F-1d8ad008c3）：共享镜像条目只认属主编辑。同租户其他人的
+        # 本地改动照常保存（公共库共享），但绝不置 dirty、不排回写——否则保存钩子会
+        # 拿编辑者自己的配置把别人的镜像正文推到配置属主的璇玑知识库。
+        owner_id = item.xj_owner_user_id
+        if owner_id is None or int(owner_id) != int(user.id):
+            logger.info(
+                "镜像条目 %s 的正文被非属主用户 %s 修改：不置 dirty、不排回写（属主=%r）",
+                item.id,
+                user.id,
+                owner_id,
+            )
+        else:
+            item.xj_local_dirty = True
+            config = await _xj_sync_config(user, db)
+            if config is not None and config.xj_sync_enabled:
+                # 后台任务自建 session（仿 t3 定稿钩子），失败静默——绝不拖慢/搞崩这次保存
+                from ..xj_sync import push_after_save
 
-            background_tasks.add_task(push_after_save, item.id, user.id)
+                background_tasks.add_task(push_after_save, item.id, user.id)
 
     await db.commit()
     await db.refresh(item)
@@ -327,6 +352,17 @@ async def resolve_item(
             item.xj_conflict,
         )
         raise HTTPException(400, "该条目不是「待裁决的同步冲突」条目")
+    # t4-xjsync-owner：裁决也是出方向入口（keep_local 会用**当前用户**的配置强推），
+    # 与保存钩子同口径——只有锚点属主本人能裁，且属主 NULL（历史存量）一律拒。
+    owner_id = item.xj_owner_user_id
+    if owner_id is None or int(owner_id) != int(user.id):
+        logger.warning(
+            "璇玑冲突裁决被拒（条目 %s）：用户 %s 不是锚点属主 %r",
+            item_id,
+            user.id,
+            owner_id,
+        )
+        raise HTTPException(403, "只有该镜像条目的属主可以裁决同步冲突")
 
     config = await _xj_sync_config(user, db)
     if config is None or not config.xuanji_url:
@@ -459,8 +495,28 @@ def _extract_docx(data: bytes) -> str:
     from xml.etree import ElementTree
 
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
-        xml = zf.read("word/document.xml")
-    root = ElementTree.fromstring(xml)
+        # 尺寸审计（F-bcd6ddb1c3）双保险①：解压前按 central directory 声明值预检。
+        # compress_size 天然受 20MB 上传上限约束，膨胀风险全在解压后的 file_size。
+        info = zf.getinfo("word/document.xml")
+        if info.file_size > DOCX_XML_MAX_BYTES:
+            raise HTTPException(
+                400, f"docx 正文解压后 {info.file_size} 字节，超过 {DOCX_XML_MAX_BYTES} 字节上限"
+            )
+        # 双保险②：分块读取 + 累计计数兜底——不押在「解压产出 ≤ 声明值」的假设上
+        # （Python zipfile 实测会按声明值截断解压流并校 CRC，但本防线不依赖该行为；
+        # 解压源一旦吐超即中止，内存封顶在 DOCX_XML_MAX_BYTES + 一个分块）。
+        buf = bytearray()
+        with zf.open("word/document.xml") as fh:
+            while True:
+                chunk = fh.read(_READ_CHUNK_BYTES)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if len(buf) > DOCX_XML_MAX_BYTES:
+                    raise HTTPException(
+                        400, f"docx 正文解压后超过 {DOCX_XML_MAX_BYTES} 字节上限，已中止解析"
+                    )
+    root = ElementTree.fromstring(bytes(buf))
     ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
     paragraphs = []
     for para in root.iter(ns + "p"):
@@ -503,11 +559,25 @@ async def upload_files(
         folder = await db.get(LibraryFolder, folder_id)
         if folder is None or folder.novel_id != novel_id:
             raise HTTPException(400, "目录不存在")
+    # 尺寸审计（F-57b80c1beb）：文件数先设上限，再逐个流式处理。
+    if len(files) > UPLOAD_MAX_FILES:
+        raise HTTPException(400, f"单次最多上传 {UPLOAD_MAX_FILES} 个文件")
     created = []
     for file in files:
-        data = await file.read()
-        if len(data) > UPLOAD_MAX_SIZE:
-            raise HTTPException(400, f"文件 {file.filename} 超过 20MB 限制")
+        # 尺寸审计（F-57b80c1beb）：分块流式读取 + 累计计数，累计一超 20MB 立即
+        # 中止——不再「先把整个文件读进内存再看大小」（超大请求体在读取阶段就
+        # 被拒，内存占用封顶在 20MB + 一个分块）。
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = await file.read(_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > UPLOAD_MAX_SIZE:
+                raise HTTPException(400, f"文件 {file.filename} 超过 20MB 限制")
+            chunks.append(chunk)
+        data = b"".join(chunks)
         content = extract_text(file.filename or "untitled.txt", data).strip()
         title = (file.filename or "未命名").rsplit(".", 1)[0][:200]
         item = LibraryItem(
@@ -568,6 +638,11 @@ async def organize_item(item_id: int, user: User = Depends(get_current_user), db
         '{"summary": "...", "tags": ["..."], "suggested_folder": "...", "reason": "一句话理由"}'
     )
     url = config.base_url.rstrip("/") + "/v1/chat/completions"
+    # SSRF 审计（X-31d2229198 共用校验器）：出站前复核用户配置的 base_url。
+    try:
+        await ensure_public_http_url_async(url)
+    except UrlGuardError as exc:
+        raise HTTPException(400, f"AI 接口地址校验失败：{exc}")
     payload = {
         "model": config.model,
         "messages": [{"role": "user", "content": prompt}],
@@ -576,7 +651,9 @@ async def organize_item(item_id: int, user: User = Depends(get_current_user), db
     }
     try:
         # 素材归类是辅助 LLM 任务：统一走 AUX 口径（默认 10 分钟）
-        async with httpx.AsyncClient(timeout=llm_timeouts.openai_timeout(llm_timeouts.aux_seconds())) as client:
+        async with httpx.AsyncClient(
+            timeout=llm_timeouts.openai_timeout(llm_timeouts.aux_seconds()), follow_redirects=False
+        ) as client:
             resp = await client.post(url, json=payload, headers={"Authorization": f"Bearer {config.api_key}"})
     except httpx.HTTPError as exc:
         raise HTTPException(400, f"无法连接 AI 接口: {exc.__class__.__name__}")

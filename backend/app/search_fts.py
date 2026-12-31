@@ -12,6 +12,8 @@
 
 from __future__ import annotations
 
+import html
+
 from sqlalchemy import bindparam, select, text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
@@ -40,8 +42,31 @@ CREATE VIRTUAL TABLE IF NOT EXISTS library_items_fts USING fts5(
 """
 
 
+#: snippet() 的高亮分隔符：**不能**用 HTML 标签。
+#: FTS5 snippet() 会把索引正文原样复制到结果里；先整段 html.escape，再把这两个
+#: 控制字符还原成 <mark>/</mark>，攻击者可控文本里的标签就只会以 &lt;img …&gt; 出现。
+_HL_OPEN = "\x01"
+_HL_CLOSE = "\x02"
+
+
+def _escape_snippet(raw: str) -> str:
+    """把 FTS5 snippet 片段转成只含 <mark>/</mark> 的安全 HTML。
+
+    snippet() 在 SQL 里用 _HL_OPEN/_HL_CLOSE 做标记（不是 HTML 标签）；这里先对
+    整段文本做 HTML 转义，再把分隔符还原为高亮标签。省略号 "…" 是普通文本，
+    转义不会动它（它不含 HTML 特殊字符）。
+    """
+    escaped = html.escape(raw or "")
+    return escaped.replace(_HL_OPEN, "<mark>").replace(_HL_CLOSE, "</mark>")
+
+
 def _strip_for_fts(content: str) -> str:
-    """把 Tiptap HTML 转换成纯文本供 FTS 索引（保留段落换行）。"""
+    """把 Tiptap HTML 转换成纯文本供 FTS 索引（保留段落换行）。
+
+    ⚠️ strip_html 会把实体（&lt; 等）还原成字符：索引正文里仍可能出现 "<img …>"
+    这样的**文本**。所以安全边界在输出端：search_fts / search_library_fts 返回
+    snippet 前一律过 _escape_snippet，绝不把索引正文当 HTML 交给前端。
+    """
     return strip_html(content or "").strip()
 
 
@@ -156,12 +181,18 @@ async def search_fts(
         await db.execute(
             text(
                 "SELECT rowid AS chapter_id, title, "
-                "  snippet(chapter_fts, 2, '<mark>', '</mark>', '…', 12) AS snippet "
+                "  snippet(chapter_fts, 2, :hl_open, :hl_close, '…', 12) AS snippet "
                 "FROM chapter_fts "
                 "WHERE chapter_fts MATCH :q AND novel_id = :nid "
                 "ORDER BY rank LIMIT :lim"
             ),
-            {"q": match_expr, "nid": novel_id, "lim": limit},
+            {
+                "q": match_expr,
+                "nid": novel_id,
+                "lim": limit,
+                "hl_open": _HL_OPEN,
+                "hl_close": _HL_CLOSE,
+            },
         )
     ).fetchall()
 
@@ -188,7 +219,7 @@ async def search_fts(
             {
                 "chapter_id": cid,
                 "title": row[1] or "",
-                "snippet": row[2] or "",
+                "snippet": _escape_snippet(row[2] or ""),
                 "count": count,
             }
         )
@@ -207,8 +238,16 @@ async def sync_library_item(db: AsyncSession, item_id: int) -> None:
     item = await db.get(LibraryItem, item_id)
     if item is None:
         return
+    # 资料库正文/标签/摘要入索引前先去 HTML 标签（此前 raw 入库，标签会进 snippet）；
+    # strip_html 复原的实体文本仍由输出端 _escape_snippet 兜底。
     body = " ".join(
-        part for part in [item.content or "", item.tags or "", item.summary or ""] if part
+        part
+        for part in (
+            _strip_for_fts(item.content or ""),
+            _strip_for_fts(item.tags or ""),
+            _strip_for_fts(item.summary or ""),
+        )
+        if part
     ).strip()
     title = (item.title or "").strip()
     scope = item.novel_id if item.novel_id is not None else _PUBLIC_SCOPE
@@ -301,11 +340,13 @@ async def search_library_fts(
             scope_cond = "AND scope = :pub"
     stmt = text(
         "SELECT rowid AS id, title, "
-        "  snippet(library_items_fts, 2, '<mark>', '</mark>', '…', 16) AS snippet "
+        "  snippet(library_items_fts, 2, :hl_open, :hl_close, '…', 16) AS snippet "
         "FROM library_items_fts "
         f"WHERE library_items_fts MATCH :q {scope_cond} "
         "ORDER BY rank LIMIT :lim"
     )
+    params["hl_open"] = _HL_OPEN
+    params["hl_close"] = _HL_CLOSE
     if use_expanding:
         # 运行期把 IN :allowed 安全展开成 IN (?, ?, …)，占位符个数随集合大小生成
         stmt = stmt.bindparams(bindparam("allowed", expanding=True))
@@ -327,7 +368,7 @@ async def search_library_fts(
             {
                 "id": iid,
                 "title": row[1] or "",
-                "snippet": row[2] or "",
+                "snippet": _escape_snippet(row[2] or ""),
                 "novel_id": it.novel_id,
                 "folder_id": it.folder_id,
                 "tags": it.tags or "",

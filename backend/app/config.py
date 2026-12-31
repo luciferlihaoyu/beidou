@@ -52,12 +52,14 @@ class Settings(BaseSettings):
     static_dir: str = ""  # 前端构建产物目录，空则仅提供 API
 
     # SSO 联邦登录（P1-3）：天宫签发 SSO JWT 的签名密钥（环境变量 TIANGONG_SSO_SECRET）。
-    # 未配置时 /sso/launch 返回 501「SSO 未配置」。
+    # 未配置时 /sso/launch 返回 501「SSO 未配置」；非空即纳入凭据强度门——
+    # 偏短（<32 字符）记 weak 告警、不阻断启动（见 _evaluate_credentials 的混合尺度）。
     tiangong_sso_secret: str = ""
 
     # SSO 协议 v2（EdDSA/Ed25519）：天宫 JWKS 公钥端点（环境变量 TIANGONG_JWKS_URL）。
-    # 配置后 /sso/launch 优先走 v2 验签（拉 JWKS 按 kid 匹配公钥验 EdDSA 票）；
-    # 未配置时回退 v1（TIANGONG_SSO_SECRET 共享密钥 HS256）。
+    # 配置后 /sso/launch 只走 v2 验签（拉 JWKS 按 kid 匹配公钥验 EdDSA 票），v2 失败
+    # （含 JWKS 网络故障）一律 401 fail-closed——**配置后 v1 共享密钥回退自动熄灭**；
+    # 未配置时才允许 v1（TIANGONG_SSO_SECRET 共享密钥 HS256）。
     tiangong_jwks_url: str = ""
 
     # 部署环境："production"/"prod" 时强制强凭据、拒绝弱默认（对齐天宫 local-auth-router 的加固）。
@@ -104,11 +106,15 @@ def _evaluate_credentials(s: Settings) -> tuple[list[str], list[str], bool]:
     比较一律用 strip 后的值：纯空白（如 `"   "`）按空值对待，不得因含空格而绕过致命集。
     长度按**字符数**计（非字节）：`openssl rand -hex 32` 得 64 字符，base64 32 字节得 44 字符，
     两者都满足 SECRET_KEY 下限。
+
+    SSO 共享密钥（TIANGONG_SSO_SECRET）：空值不算（SSO 未启用是常态）；非空但偏短
+    （<32 字符）只进 weak、永不阻断——与"自定短值只告警"的混合尺度一致。
     """
     fatal: list[str] = []
     weak: list[str] = []
     sk = s.secret_key.strip()
     pw = s.admin_password.strip()
+    ssec = s.tiangong_sso_secret.strip()
 
     if sk in _PUBLIC_SECRET_VALUES:
         fatal.append(
@@ -132,6 +138,14 @@ def _evaluate_credentials(s: Settings) -> tuple[list[str], list[str], bool]:
     elif len(pw) < _MIN_PASSWORD_LEN:
         weak.append(
             f"ADMIN_PASSWORD 仅 {len(pw)} 个字符，建议 ≥{_MIN_PASSWORD_LEN}（推荐 16+）"
+        )
+
+    # SSO 共享密钥（v1 通道）：SSO 票可被离线爆破，偏短风险高，下限对齐 SECRET_KEY
+    # 的 _MIN_SECRET_LEN；但只进 weak、不阻断启动——SSO 未启用是常态，弱值也不拒启。
+    if ssec and len(ssec) < _MIN_SECRET_LEN:
+        weak.append(
+            f"SSO 共享密钥偏短：TIANGONG_SSO_SECRET 仅 {len(ssec)} 个字符，"
+            f"建议 ≥{_MIN_SECRET_LEN}（`openssl rand -hex 32` 得 64）"
         )
 
     return fatal, weak, (not sk or not pw)

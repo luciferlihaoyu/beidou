@@ -5,6 +5,8 @@
 
 import io
 import json
+import os
+import tempfile
 import zipfile
 from datetime import datetime, timezone
 
@@ -12,14 +14,36 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import create_engine, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..alist import AlistClient, AlistError
-from ..config import settings
-from ..db import get_db
+from ..db import Base, get_db
 from ..deps import get_current_user
-from ..models import IntegrationConfig, User
+from ..url_guard import UrlGuardError, ensure_public_http_url_async, guarded_request
+from ..models import (
+    AiChapterJob,
+    AiProject,
+    Chapter,
+    ChapterSnapshot,
+    Character,
+    CharacterRelation,
+    ChatMessage,
+    Foreshadowing,
+    IntegrationConfig,
+    LibraryFolder,
+    LibraryItem,
+    Novel,
+    NovelTerm,
+    OutlineNode,
+    PomoLog,
+    RecycleBin,
+    User,
+    Volume,
+    WorldviewEntry,
+    WritingHourlyStat,
+    WritingStat,
+)
 
 router = APIRouter(prefix="/api/integrations", tags=["integrations"])
 
@@ -75,6 +99,18 @@ async def get_integration(user: User = Depends(get_current_user), db: AsyncSessi
 @router.put("")
 async def save_integration(data: IntegrationIn, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     config = await _get_config(user, db)
+    # SSRF 审计（F-04dff08c15）：alist_url / xuanji_url 是用户可控出站目标——保存入口先过
+    # 统一守卫（留空 = 清空/停用该集成，不校验）；每次出站前另有逐跳复核。
+    if data.alist_url.strip():
+        try:
+            await ensure_public_http_url_async(data.alist_url)
+        except UrlGuardError as exc:
+            raise HTTPException(400, f"AList 地址校验失败：{exc}")
+    if data.xuanji_url.strip():
+        try:
+            await ensure_public_http_url_async(data.xuanji_url)
+        except UrlGuardError as exc:
+            raise HTTPException(400, f"璇玑地址校验失败：{exc}")
     config.alist_url = data.alist_url.strip()
     config.alist_username = data.alist_username.strip()
     config.alist_root = ("/" + data.alist_root.strip().strip("/")) if data.alist_root.strip() else "/"
@@ -156,32 +192,131 @@ async def test_alist(user: User = Depends(get_current_user), db: AsyncSession = 
     return {"ok": True, "message": f"连接成功，{config.alist_root}（backup、uploads、covers）已就绪，读写均正常"}
 
 
-def _sqlite_path() -> str:
-    prefix = "sqlite+aiosqlite:///"
-    url = settings.db_url
-    return url[len(prefix):] if url.startswith(prefix) else ""
+def _orm_row_dict(obj) -> dict:
+    """把 ORM 持久化对象展开成列名 -> 值的字典（含主键 id，跨表引用关系随行保留）。"""
+    return {c.name: getattr(obj, c.name) for c in obj.__table__.columns}
 
 
-async def _do_backup(config: IntegrationConfig) -> dict:
-    """备份核心：SQLite 打包 zip 上传 AList（供手动端点与自动后台任务共用）。"""
+async def _collect_user_rows(db: AsyncSession, user_id: int) -> dict[str, list[dict]]:
+    """按白名单收集该用户的全部数据行，返回 {表名: [行字典]}。
+
+    审计修复（原 integrations.py:181）：旧实现把整库 SQLite 文件直接打包进 zip，
+    任何登录用户都能借此拖走全站数据（他人正文/记忆 + 明文第三方凭据列）。
+    现改为**白名单**导出——fail-safe 语义：只有登记过的表才可能进备份，
+    新增表若忘记登记，后果是「少备份」而不是「多泄密」。
+
+    以下内容**不进备份**，逐表理由：
+    - integration_configs：alist_password / xuanji_api_key 是明文第三方凭据列，
+      恢复后由用户在「集成」页重填；
+    - ai_configs：api_key 是 AI 提供商明文凭据列，恢复后由用户重填；
+    - library_folders / library_items 中 novel_id 为 NULL 的行：公共库
+      （见 library.py——「novel_id 为 None 表示公共库（全用户共享）」），
+      无个人归属，不属于「该用户自己的数据行」，被 novel_id IN (...) 天然排除；
+    - users 仅导出本人一行（见下），其他用户的行一律不进。
+    """
+    rows: dict[str, list[dict]] = {}
+
+    # 本人账号行：仅一行，保证恢复（停服替换 beidou.db）后 novels.user_id 等
+    # 归属仍能解析到本人用户名；其他用户行（含其 password_hash）绝不进备份。
+    me = (await db.execute(select(User).where(User.id == user_id))).scalars().first()
+    if me is not None:
+        rows[User.__tablename__] = [_orm_row_dict(me)]
+
+    # 直接挂 user_id 的表
+    for model in (Novel, AiProject, PomoLog, RecycleBin):
+        result = await db.execute(select(model).where(model.user_id == user_id))
+        rows[model.__tablename__] = [_orm_row_dict(o) for o in result.scalars().all()]
+
+    # 经 novel_id 归属的表（novel 属于本人）——select(列) 的 scalars() 已是 int 标量，直接收集
+    novel_ids = (await db.execute(select(Novel.id).where(Novel.user_id == user_id))).scalars().all()
+    for model in (
+        Volume,
+        Chapter,
+        Character,
+        WorldviewEntry,
+        Foreshadowing,
+        NovelTerm,
+        OutlineNode,
+        ChatMessage,
+        WritingStat,
+        WritingHourlyStat,
+        CharacterRelation,
+        LibraryFolder,
+        LibraryItem,
+    ):
+        if not novel_ids:
+            rows[model.__tablename__] = []
+            continue
+        result = await db.execute(select(model).where(model.novel_id.in_(novel_ids)))
+        rows[model.__tablename__] = [_orm_row_dict(o) for o in result.scalars().all()]
+
+    # 二级归属：chapter_snapshots.chapter_id → chapters、ai_chapter_jobs.project_id → ai_projects
+    chapter_ids = [r["id"] for r in rows.get(Chapter.__tablename__, [])]
+    project_ids = [r["id"] for r in rows.get(AiProject.__tablename__, [])]
+    for model, ref_col, ref_ids in (
+        (ChapterSnapshot, ChapterSnapshot.chapter_id, chapter_ids),
+        (AiChapterJob, AiChapterJob.project_id, project_ids),
+    ):
+        if not ref_ids:
+            rows[model.__tablename__] = []
+            continue
+        result = await db.execute(select(model).where(ref_col.in_(ref_ids)))
+        rows[model.__tablename__] = [_orm_row_dict(o) for o in result.scalars().all()]
+
+    return rows
+
+
+def _build_scoped_db_bytes(rows_by_table: dict[str, list[dict]]) -> bytes:
+    """把白名单行重建为独立 SQLite 库，返回其字节流。
+
+    schema 按**当前代码**的 Base.metadata 生成（含索引）：恢复到本版本代码时
+    表结构必然匹配。行以 SQLAlchemy 表插入（datetime 等类型由列类型正确序列化），
+    主键 id 原样保留，章节快照/AI 任务等跨表引用关系不变。
+    """
+    fd, tmp_path = tempfile.mkstemp(prefix="beidou-scope-", suffix=".db")
+    os.close(fd)
+    engine = create_engine(f"sqlite:///{tmp_path}")
+    try:
+        with engine.begin() as conn:
+            Base.metadata.create_all(conn)
+            for name, table_rows in rows_by_table.items():
+                if not table_rows:
+                    continue
+                conn.execute(Base.metadata.tables[name].insert(), table_rows)
+        with open(tmp_path, "rb") as fh:
+            return fh.read()
+    finally:
+        engine.dispose()
+        os.unlink(tmp_path)
+
+
+async def _do_backup(config: IntegrationConfig, db: AsyncSession, user_id: int) -> dict:
+    """备份核心：导出**该用户自己的数据行**重建 SQLite，打包 zip 上传 AList。
+
+    供手动端点与自动后台任务共用（db 为请求侧/任务侧会话，user_id 为备份归属人）。
+    zip 布局与旧版兼容：beidou.db + manifest.json，前端/恢复流程（停服替换文件）不变。
+    """
     client = _alist_client(config)
-    db_path = _sqlite_path()
-    if not db_path:
-        raise HTTPException(400, "当前不是 SQLite 数据库，暂不支持自动备份")
 
-    from pathlib import Path
-
-    path = Path(db_path)
-    if not path.exists():
-        raise HTTPException(400, "未找到数据库文件")
+    rows_by_table = await _collect_user_rows(db, user_id)
+    scoped_db = _build_scoped_db_bytes(rows_by_table)
 
     now = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.write(path, "beidou.db")
+        zf.writestr("beidou.db", scoped_db)
         zf.writestr(
             "manifest.json",
-            json.dumps({"app": "beidou", "created_at": now, "format": "sqlite-zip"}, ensure_ascii=False, indent=2),
+            json.dumps(
+                {
+                    "app": "beidou",
+                    "created_at": now,
+                    "format": "sqlite-zip",
+                    "scope": "user",  # 审计修复：产物只含该用户的数据行，不再是整库
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
         )
     data = buf.getvalue()
     remote = f"{config.alist_root.strip('/')}/backup/beidou-{now}.zip"
@@ -196,9 +331,9 @@ async def _do_backup(config: IntegrationConfig) -> dict:
 
 @router.post("/alist/backup")
 async def backup_to_alist(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
-    """把 SQLite 数据库打包为 zip 上传到 AList 的 {root}/backup/ 目录。"""
+    """把本人数据行重建为 SQLite 打包 zip 上传到 AList 的 {root}/backup/ 目录。"""
     config = await _get_config(user, db)
-    result = await _do_backup(config)
+    result = await _do_backup(config, db, user.id)
     config.last_backup_at = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     await db.commit()
     return result
@@ -223,7 +358,7 @@ async def auto_backup_tick() -> int:
             if not config.alist_url or config.last_backup_at == today:
                 continue
             try:
-                await _do_backup(config)
+                await _do_backup(config, db, config.user_id)
                 config.last_backup_at = today
                 await db.commit()
                 n += 1
@@ -295,15 +430,25 @@ async def download_alist_backup(
 
 # ---------- 璇玑知识库 ----------
 
-def _xuanji_base(config: IntegrationConfig) -> str:
+async def _xuanji_base(config: IntegrationConfig) -> str:
+    """取璇玑出站基址并过出站守卫（SSRF 审计 F-04dff08c15：保存时校验 + 这里每次出站前复核）。"""
     if not config.xuanji_url:
         raise HTTPException(400, "请先在「账号设置 → 集成」里填写璇玑地址")
-    return config.xuanji_url.rstrip("/")
+    base = config.xuanji_url.rstrip("/")
+    try:
+        await ensure_public_http_url_async(base)
+    except UrlGuardError as exc:
+        raise HTTPException(400, f"璇玑地址校验失败：{exc}")
+    return base
 
 
 async def _xuanji_call(config: IntegrationConfig, procedure: str, input_data: dict | None = None):
-    """调用璇玑的 tRPC 查询接口（superjson 格式，GET）。返回解包后的 data。"""
-    base = _xuanji_base(config)
+    """调用璇玑的 tRPC 查询接口（superjson 格式，GET）。返回解包后的 data。
+
+    出站走 guarded_request：重定向不自动跟随、每一跳重新校验解析地址，
+    响应体缓冲有上限（SSRF 审计 F-04dff08c15）。
+    """
+    base = await _xuanji_base(config)
     url = f"{base}/api/trpc/{procedure}"
     params = {}
     if input_data is not None:
@@ -312,8 +457,10 @@ async def _xuanji_call(config: IntegrationConfig, procedure: str, input_data: di
     if config.xuanji_api_key:
         headers["Authorization"] = f"Bearer {config.xuanji_api_key}"
     try:
-        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-            resp = await client.get(url, params=params, headers=headers)
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await guarded_request(client, "GET", url, params=params, headers=headers)
+    except UrlGuardError as exc:
+        raise HTTPException(400, f"璇玑地址校验失败：{exc}")
     except httpx.HTTPError as exc:
         raise HTTPException(400, f"无法连接璇玑: {exc.__class__.__name__}")
     if resp.status_code in (401, 403):
@@ -344,10 +491,12 @@ async def _xuanji_call(config: IntegrationConfig, procedure: str, input_data: di
 async def test_xuanji(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     """璇玑连通性测试：ping 公共接口探活 + 带 Key 读知识库树验证权限。"""
     config = await _get_config(user, db)
-    base = _xuanji_base(config)
+    base = await _xuanji_base(config)
     try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-            resp = await client.get(f"{base}/api/trpc/ping")
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await guarded_request(client, "GET", f"{base}/api/trpc/ping")
+    except UrlGuardError as exc:
+        raise HTTPException(400, f"璇玑地址校验失败：{exc}")
     except httpx.HTTPError as exc:
         raise HTTPException(400, f"无法连接璇玑: {exc.__class__.__name__}")
     if resp.status_code >= 400:
@@ -403,14 +552,16 @@ async def _xuanji_mcp(config: IntegrationConfig, tool: str, args: dict):
     写能力走这里（document_upsert/folder_create 等 MCP 工具），
     读取走 _xuanji_call（tRPC）。响应兼容纯 JSON 与 SSE（text/event-stream）。
     """
-    base = _xuanji_base(config)
+    base = await _xuanji_base(config)
     headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
     if config.xuanji_api_key:
         headers["Authorization"] = f"Bearer {config.xuanji_api_key}"
     payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}}
     try:
-        async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
-            resp = await client.post(f"{base}/api/mcp", json=payload, headers=headers)
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await guarded_request(client, "POST", f"{base}/api/mcp", json=payload, headers=headers)
+    except UrlGuardError as exc:
+        raise HTTPException(400, f"璇玑地址校验失败：{exc}")
     except httpx.HTTPError as exc:
         raise HTTPException(400, f"无法连接璇玑: {exc.__class__.__name__}")
     if resp.status_code in (401, 403):

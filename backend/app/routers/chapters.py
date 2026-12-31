@@ -6,9 +6,10 @@
 
 import json
 import logging
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,6 +21,15 @@ from ..utils import chapter_display_title, order_chapters
 router = APIRouter(prefix="/api/novels/{novel_id}/chapters", tags=["chapters"])
 
 logger = logging.getLogger("beidou.chapters")
+
+# 尺寸审计（F-f315de2b05）：章节正文与标签的入库上限。
+# - 正文 2_000_000 字符：顶格目标章 2 万字、整章润色 15000 字上限，正常使用
+#   距上限两个数量级；2MB 挡住巨型粘贴/脚本灌库。
+# - 标签 ≤ 50 个、单个 ≤ 50 字：自由标签是检索辅助，超过这个量级只会把列表
+#   接口与 tag 过滤拖成无界串。
+CHAPTER_CONTENT_MAX_CHARS = 2_000_000
+CHAPTER_TAGS_MAX_COUNT = 50
+CHAPTER_TAG_MAX_CHARS = 50
 
 
 class ChapterOut(BaseModel):
@@ -47,12 +57,15 @@ class ChapterIn(BaseModel):
 
 class ChapterUpdateIn(BaseModel):
     title: str | None = Field(default=None, max_length=200)
-    content: str | None = None
+    content: str | None = Field(default=None, max_length=CHAPTER_CONTENT_MAX_CHARS)  # 尺寸审计（F-f315de2b05）
     volume_id: int | None = None  # 提供时移动到其他卷（null = 未分卷）
     # status 合法值仅三档；非法值由 Pydantic 422 自动拒绝
     status: str | None = Field(default=None, pattern="^(draft|writing|done)$")
     # tags: None = 不改；显式传 [] = 清空；传 ["a","b"] = 覆盖
-    tags: list[str] | None = None
+    # 尺寸审计（F-f315de2b05）：数量与单项长度双上限（Pydantic 422 拒绝）
+    tags: list[Annotated[str, StringConstraints(max_length=CHAPTER_TAG_MAX_CHARS)]] | None = Field(
+        default=None, max_length=CHAPTER_TAGS_MAX_COUNT
+    )
 
 
 class ReorderIn(BaseModel):

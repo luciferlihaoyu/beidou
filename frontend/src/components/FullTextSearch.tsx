@@ -1,8 +1,8 @@
 /** 全书全文搜索（Ctrl+Shift+F）：FTS5 后端 + 高亮 snippet。
  *
  * - 调 GET /api/novels/{id}/search/fts?q=...&limit=30
- * - 返回每章 snippet（包含 <mark>高亮</mark> 关键词）
- * - 渲染用 dangerouslySetInnerHTML（高亮是后端 HTML 安全字符串）
+ * - 返回每章 snippet：后端已转义正文，只保留 <mark> 高亮标记
+ * - 渲染走 renderSnippet：按标记切段成 React 节点，绝不注入 HTML
  * - 点结果跳转到该章节（用 CmdPalette 同样的 setActiveId 回调）
  *
  * 触发：父级 useGlobalShortcuts 监听 ctrl+shift+f，调 onOpen
@@ -21,6 +21,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { api, type Chapter } from "@/lib/api";
+import { renderSnippet } from "@/lib/snippet";
 
 interface FTSSnippet {
   chapter_id: number;
@@ -168,11 +169,10 @@ export default function FullTextSearch({
                       {r.count} 处
                     </Badge>
                   </div>
-                  <div
-                    className="line-clamp-2 text-xs leading-relaxed text-foreground/80"
-                    // FTS snippet 含 <mark>...</mark> 高亮；mark 在样式里黄色
-                    dangerouslySetInnerHTML={{ __html: r.snippet }}
-                  />
+                  <div className="line-clamp-2 text-xs leading-relaxed text-foreground/80">
+                    {/* 后端已转义摘要正文，仅 <mark> 高亮标记；文本走 React 节点自动转义 */}
+                    {renderSnippet(r.snippet)}
+                  </div>
                 </button>
               ))}
             </div>

@@ -143,7 +143,10 @@ class TestChatTextStreamsUpstream:
         with pytest.raises(factory_mod.HTTPException) as ei:
             asyncio.run(factory_mod._chat_text(make_config(), "s", "u"))
         assert ei.value.status_code == 502
-        assert str(ei.value.detail).startswith("AI 接口返回 500: upstream exploded"), "非 200 文案形状必须原样保留"
+        # SSRF 审计（F-949fb92f63）：非 200 文案保留「AI 接口返回 NNN」前缀形状，
+        # 但不再回显上游 body（这里断言 body「upstream exploded」被吃掉）。
+        assert str(ei.value.detail).startswith("AI 接口返回 500"), "非 200 文案形状（状态码前缀）必须保留"
+        assert "upstream exploded" not in str(ei.value.detail), "错误文案不得回显上游响应体"
         assert len(requests) == 1, "5xx 不属于 stream_options 回退场景，不该重试"
 
     def test_4xx_from_stream_options_retries_once_without_it(self, monkeypatch):

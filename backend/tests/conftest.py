@@ -13,11 +13,15 @@
 """
 
 import atexit
+import ipaddress
 import os
 import shutil
+import socket
 import sys
 import tempfile
 from pathlib import Path
+
+import pytest
 
 BACKEND_DIR = str(Path(__file__).resolve().parent.parent)
 if BACKEND_DIR not in sys.path:
@@ -56,3 +60,23 @@ atexit.register(shutil.rmtree, _TMP_ROOT, ignore_errors=True)
 
 # ---- 环境就绪，方可安全导入应用 ----
 from app.main import app  # noqa: E402  pylint: disable=wrong-import-position
+
+
+# ---- 出站守卫的零网络打桩（t1-ssrf-guard）----
+# app/url_guard.py 在每次用户可控 URL 出站前用 socket.getaddrinfo 解析**全部**地址并
+# 拒绝非公网结果。既有测试大量使用 .invalid / example.com 这类**不可解析或不应真解析**
+# 的域名（出站 HTTP 层已用 httpx.MockTransport 打桩），守卫的真实 DNS 会打穿这层隔离，
+# 让 six 个以上既有测试文件在无网镜像里变红。
+# 因此在测试进程里把 getaddrinfo 统一桩成「解析到公网地址」：
+# - 域名类负向用例（解析到私网/解析失败）在各自测试里显式再打桩（后打的覆盖先打的）；
+# - IP 字面量（127.0.0.1 / 169.254.169.254 / ::1 等）根本不经过 DNS，不受本桩影响。
+_PUBLIC_STUB = ipaddress.ip_address("93.184.216.34")
+
+
+def _fake_getaddrinfo(host, port, *args, **kwargs):
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (str(_PUBLIC_STUB), int(port or 0)))]
+
+
+@pytest.fixture(autouse=True)
+def _no_network_dns(monkeypatch):
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo)

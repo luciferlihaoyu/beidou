@@ -38,6 +38,7 @@ from .anti_llm import (
     dimension_values,
 )
 from .llm_timeouts import openai_timeout
+from .url_guard import ensure_public_http_url_async
 
 #: 四种状态的人话口径（学 open-skoob 的 SIGNAL_STATUS_TEXT；t8 报告直接引用）。
 SIGNAL_STATUS_TEXT: dict[str, str] = {
@@ -100,15 +101,18 @@ async def _raw_completion(config: Any, payload: dict) -> dict:
 
     为什么不走 _chat_text：它为了治 CF 524 强制流式、只回拼接文本，
     **拿不到 choices[0].logprobs**。能力探测必须看到完整响应对象。
-    非 200 抛 RuntimeError（带状态码与响应头 200 字），由 perplexity_signal 归类为 failed。
+    非 200 抛 RuntimeError（只带状态码——SSRF 审计 F-b31d5045a9：不再把
+    上游 body 回显进错误详情，由 perplexity_signal 归类为 failed）。
     """
     url = config.base_url.rstrip("/") + "/v1/chat/completions"
     headers = {"Authorization": f"Bearer {config.api_key}"}
+    # SSRF 审计（F-b31d5045a9）：base_url 是用户可控出站目标，请求前过统一守卫。
+    await ensure_public_http_url_async(url)
     # 探活要快速失败（llm_timeouts 模块注释明说这类交互式探活保持短超时），30s 读超时。
-    async with httpx.AsyncClient(timeout=openai_timeout(30)) as client:
+    async with httpx.AsyncClient(timeout=openai_timeout(30), follow_redirects=False) as client:
         resp = await client.post(url, json=payload, headers=headers)
         if resp.status_code != 200:
-            raise RuntimeError(f"AI 接口返回 {resp.status_code}: {resp.text[:200]}")
+            raise RuntimeError(f"AI 接口返回 {resp.status_code}")
         return resp.json()
 
 

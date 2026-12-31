@@ -10,6 +10,8 @@ import urllib.parse
 
 import httpx
 
+from .url_guard import MAX_DOWNLOAD_BYTES, UrlGuardError, ensure_public_http_url_async, guarded_request
+
 TIMEOUT = httpx.Timeout(60.0, connect=15.0)
 PUT_TIMEOUT = httpx.Timeout(300.0, connect=15.0)  # 上传大文件用更长的读超时
 
@@ -65,10 +67,23 @@ class AlistClient:
         headers: dict[str, str] | None = None,
         timeout: httpx.Timeout = TIMEOUT,
     ) -> dict:
-        """发一次原始请求并解析信封；网络/解析异常统一包装为 AlistError。"""
+        """发一次原始请求并解析信封；网络/解析异常统一包装为 AlistError。
+
+        SSRF 审计（F-04dff08c15）：base_url 是用户配置的出站目标——
+        请求前过统一守卫；重定向不自动跟随（guarded_request 逐跳校验手动跟随），
+        响应体缓冲有上限。
+        """
         try:
-            async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, transport=self._transport) as client:
-                resp = await client.request(method, url, json=json_body, content=data, headers=headers)
+            await ensure_public_http_url_async(url)
+        except UrlGuardError as exc:
+            raise AlistError(str(exc)) from exc
+        try:
+            async with httpx.AsyncClient(timeout=timeout, transport=self._transport) as client:
+                resp = await guarded_request(
+                    client, method, url, json=json_body, content=data, headers=headers
+                )
+        except UrlGuardError as exc:
+            raise AlistError(f"地址校验失败：{exc}") from exc
         except httpx.HTTPError as exc:
             raise AlistError(f"无法连接 AList: {exc.__class__.__name__}") from exc
         try:
@@ -189,6 +204,9 @@ class AlistClient:
         """下载文件到内存：先 POST /api/fs/get 拿 raw_url（带签名直链），再 GET raw_url 取字节。
 
         用于小文件（如备份 zip）；不适合大文件（会全部加载到内存）。
+        尺寸审计（F-a9ba1836eb）：下载走 url_guard.guarded_request（与全站出站
+        同一口径），响应体上限 = MAX_DOWNLOAD_BYTES（256MB，备份 zip 场景）——
+        Content-Length 声明超限直接拒，流式累计超限立即中止，单一口径不另设限。
         """
         meta = await self._req("POST", "/api/fs/get", json_body={"path": self._norm(path)})
         raw_url = meta.get("raw_url")
@@ -201,13 +219,21 @@ class AlistClient:
             url = raw_url
         else:
             url = self.base + "/" + raw_url.lstrip("/")
+        # SSRF 审计（F-04dff08c15）：raw_url 由 AList 服务端返回，同样可能被配置/劫持
+        # 指向内网——下载前过守卫，且走 guarded_request（逐跳校验 + 响应体上限，
+        # 防超大备份把进程内存拖垮）。
+        try:
+            await ensure_public_http_url_async(url)
+        except UrlGuardError as exc:
+            raise AlistError(f"下载地址校验失败：{exc}") from exc
         try:
             async with httpx.AsyncClient(
                 timeout=httpx.Timeout(60.0, connect=15.0),
-                follow_redirects=True,
                 transport=self._transport,
             ) as client:
-                resp = await client.get(url)
+                resp = await guarded_request(client, "GET", url, max_bytes=MAX_DOWNLOAD_BYTES)
+        except UrlGuardError as exc:
+            raise AlistError(f"下载地址校验失败：{exc}") from exc
         except httpx.HTTPError as exc:
             raise AlistError(f"下载 AList 文件失败: {exc.__class__.__name__}") from exc
         if resp.status_code != 200:

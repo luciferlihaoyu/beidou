@@ -47,6 +47,18 @@ XJ_EXCLUDED_FOLDER = "北斗小说资料"
 #: 镜像条目标签（区别于手动/导入条目，也便于资料库筛选）
 XJ_SYNC_TAG = "璇玑同步"
 
+# 尺寸审计（F-3efdb7ad77）：入站镜像的入库预算。一轮同步在全局锁内「拉全文 →
+# 改库」，无界内容/无界篇数会把锁持有时长与共享库体量一起拖爆：
+#: 单篇正文截断上限（字符）。璇玑知识文档正常几千字；50 万字符覆盖最长的
+#: 调研长文仍绰绰有余，超限截断并在日志说明（截断是保守侧，原文仍在璇玑）。
+XJ_SYNC_MAX_CONTENT_CHARS = 500_000
+#: 单轮最多拉取全文的文档数。超出部分本轮不动——基线未刷新，下一轮依旧落入
+#: new/overwrite 分流，天然续传；避免首轮接入大库时长时间持全局锁。
+XJ_SYNC_MAX_DOCS_PER_ROUND = 50
+#: 基线字符串上限（字符）。ISO 形态约 30 字符；防畸形 updatedAt（超长数字串等）
+#: 被原样入库。
+XJ_SYNC_MAX_BASELINE_CHARS = 64
+
 #: 纯数字时间戳（int/float/数字串）——按 epoch 毫秒折算，见 ``_norm_ts``
 _NUMERIC_TS_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 
@@ -106,6 +118,22 @@ def _doc_id(doc) -> str:
         return ""
     raw = doc.get("id")
     return "" if raw is None else str(raw).strip()
+
+
+def _is_owner(item, user_id) -> bool:
+    """条目锚点属主是否就是该用户（纯函数，fail-closed）。
+
+    ``xj_owner_user_id`` 为空（历史存量未认领）/ 任一侧缺失 / 非数字 → 一律 False：
+    属主未知就不许出方向回写（t4-xjsync-owner：宁可少推一次，不可把他人内容推到
+    配置属主的璇玑库）。
+    """
+    owner = getattr(item, "xj_owner_user_id", None)
+    if owner is None or user_id is None:
+        return False
+    try:
+        return int(owner) == int(user_id)
+    except (TypeError, ValueError):
+        return False
 
 
 def _parse_folder_names(raw) -> set[str]:
@@ -216,6 +244,40 @@ def _select_tree_docs(tree: dict, whitelist: set[str]) -> tuple[list[dict], list
 # ---------- IO 辅助 ----------
 
 
+def _clamp_inbound_content(text, *, doc_id) -> str:
+    """入站正文截断（尺寸审计 F-3efdb7ad77）：超上限截断并 warning 说明。
+
+    截断是保守侧：原文仍在璇玑，本地镜像只是不再整存无界内容。
+    """
+    raw = text or ""
+    if len(raw) <= XJ_SYNC_MAX_CONTENT_CHARS:
+        return raw
+    logger.warning(
+        "入站镜像正文超限截断：文档 %s 共 %d 字，截到 %d 字（上限防无界入库，原文保留在璇玑）",
+        doc_id,
+        len(raw),
+        XJ_SYNC_MAX_CONTENT_CHARS,
+    )
+    return raw[:XJ_SYNC_MAX_CONTENT_CHARS]
+
+
+def _clamp_baseline(value) -> str:
+    """入站基线截断（尺寸审计 F-3efdb7ad77）：畸形超长 updatedAt 不整串入库。
+
+    正常 ISO 形态 ~30 字符；超限只可能是上游返回了畸形值，截断 + 日志说明
+    （截断后的串不再可比较，等价于「基线失效」，下一轮按变更处理，宁可多对账一次）。
+    """
+    baseline = _norm_ts(value)
+    if len(baseline) <= XJ_SYNC_MAX_BASELINE_CHARS:
+        return baseline
+    logger.warning(
+        "入站镜像基线超长截断：%d 字符 → %d 字符（畸形 updatedAt，截断后下轮按变更重对账）",
+        len(baseline),
+        XJ_SYNC_MAX_BASELINE_CHARS,
+    )
+    return baseline[:XJ_SYNC_MAX_BASELINE_CHARS]
+
+
 async def _fetch_document(config: IntegrationConfig, doc: dict) -> dict | None:
     """取单篇全文；失败或空响应返回 None（调用方计入 failed 并继续，绝不炸整批）。"""
     # 函数内 import：与 ai_factory._recall_own_spec 同口径，便于测试直接 monkeypatch 模块属性
@@ -295,6 +357,54 @@ async def sync_from_xuanji(config: IntegrationConfig, db: AsyncSession) -> dict:
 
     new_docs, to_overwrite, to_protect, to_conflict = _diff_in(tree_docs, local_map)
 
+    # 历史镜像认领（t4-xjsync-owner）：存量条目没有属主（NULL），首次被某份配置的白名单树
+    # 命中时归该配置属主。**已有属主一律不抢**（A 镜像的条目不能被 B 的同步顺走）——
+    # 属主在入站创建时写入，之后只补 NULL，不改写。
+    config_owner = getattr(config, "user_id", None)
+    if config_owner is not None:
+        for doc in tree_docs:
+            item = items_by_doc.get(_doc_id(doc))
+            if item is not None and item.xj_owner_user_id is None:
+                item.xj_owner_user_id = config_owner
+                logger.info(
+                    "认领历史璇玑镜像条目 %s（doc_id=%s）→ 用户 %s",
+                    item.id,
+                    _doc_id(doc),
+                    config_owner,
+                )
+
+    # 入方向也按属主收敛（t4-xjsync-owner）：别的配置属主的镜像条目一个字节都不动
+    # （不覆盖 content、不置 conflict、不刷基线）——只由属主自己的配置管理。本轮按
+    # 锚点命中、但属主不是本配置的条目落入 skipped 计数。
+    def _mine(doc) -> bool:
+        hit = items_by_doc.get(_doc_id(doc))
+        return hit is None or hit.xj_owner_user_id in (None, config_owner)
+
+    to_overwrite = [d for d in to_overwrite if _mine(d)]
+    to_protect = [d for d in to_protect if _mine(d)]
+    to_conflict = [d for d in to_conflict if _mine(d)]
+
+    # 全集快照（截断前）：末尾 bucketed/skipped 统计仍按全集口径，延后项不冒充 skipped
+    all_new, all_over = new_docs, to_overwrite
+
+    # 单轮拉取数上限（尺寸审计 F-3efdb7ad77）：拉全文与入库都在全局锁内，首轮
+    # 接入几百篇的大库会长时间持锁。超出部分本轮不动——它们的基线未刷新，下一
+    # 轮依旧落入 new/overwrite 分流，天然续传。
+    deferred = 0
+    if len(new_docs) + len(to_overwrite) > XJ_SYNC_MAX_DOCS_PER_ROUND:
+        quota = XJ_SYNC_MAX_DOCS_PER_ROUND
+        new_docs = all_new[:quota]
+        quota -= len(new_docs)
+        to_overwrite = all_over[:max(0, quota)]
+        deferred = (len(all_new) - len(new_docs)) + (len(all_over) - len(to_overwrite))
+        logger.warning(
+            "入站镜像单轮拉取数超上限（%d 篇）：本轮处理 %d 篇、延后 %d 篇"
+            "（基线未动，下一轮自动续传）",
+            XJ_SYNC_MAX_DOCS_PER_ROUND,
+            len(new_docs) + len(to_overwrite),
+            deferred,
+        )
+
     added = 0
     updated = 0
     failed = 0
@@ -311,12 +421,14 @@ async def sync_from_xuanji(config: IntegrationConfig, db: AsyncSession) -> dict:
             novel_id=None,
             folder_id=folder.id if folder is not None else None,
             title=str(full.get("title") or doc.get("title") or "")[:200],
-            content=full.get("content") or "",
+            content=_clamp_inbound_content(full.get("content"), doc_id=_doc_id(doc)),
             tags=XJ_SYNC_TAG,
             summary="",
             source="xuanji",
             xj_doc_id=_doc_id(doc),
-            xj_doc_updated_at=_norm_ts(doc.get("updatedAt")),
+            xj_doc_updated_at=_clamp_baseline(doc.get("updatedAt")),
+            # 锚点属主 = 执行这次镜像的配置属主（t4-xjsync-owner）：出方向只认属主
+            xj_owner_user_id=config_owner,
         )
         db.add(item)
         touched.append(item)
@@ -333,8 +445,8 @@ async def sync_from_xuanji(config: IntegrationConfig, db: AsyncSession) -> dict:
         if full is None:
             failed += 1
             continue
-        item.content = full.get("content") or ""
-        item.xj_doc_updated_at = _norm_ts(doc.get("updatedAt"))
+        item.content = _clamp_inbound_content(full.get("content"), doc_id=_doc_id(doc))
+        item.xj_doc_updated_at = _clamp_baseline(doc.get("updatedAt"))
         touched.append(item)
         updated += 1
 
@@ -360,7 +472,7 @@ async def sync_from_xuanji(config: IntegrationConfig, db: AsyncSession) -> dict:
         except Exception:  # noqa: BLE001  FTS 不可用不阻塞同步
             logger.debug("资料库 FTS 同步失败（不影响本轮同步结果）", exc_info=True)
 
-    bucketed = {_doc_id(d) for d in (*new_docs, *to_overwrite, *to_protect, *to_conflict)}
+    bucketed = {_doc_id(d) for d in (*all_new, *all_over, *to_protect, *to_conflict)}
     skipped = sum(1 for doc in tree_docs if _doc_id(doc) and _doc_id(doc) not in bucketed)
 
     return {
@@ -478,6 +590,18 @@ async def push_item_to_xuanji(item: LibraryItem, config: IntegrationConfig, db: 
     if not doc_id:
         return "failed"  # 无锚条目不该走到这（调用方都已按 xj_doc_id != "" 过滤）
 
+    # 属主校验（t4-xjsync-owner，纵深防御）：条目锚点属主必须 == 配置属主（含 NULL 未认领
+    # 一律拒）。三个调用方（push_dirty_batch / push_after_save / resolve_item）已各自卡过，
+    # 这里再卡一道——任何新调用点都绕不过「把 A 的镜像推到 B 的璇玑库」这条路。
+    if not _is_owner(item, getattr(config, "user_id", None)):
+        logger.warning(
+            "拒绝回写璇玑（条目 %s）：锚点属主=%r 与配置属主=%r 不一致（fail-closed，不写璇玑）",
+            getattr(item, "id", None),
+            getattr(item, "xj_owner_user_id", None),
+            getattr(config, "user_id", None),
+        )
+        return "failed"
+
     try:
         current = await _resolve_xuanji_doc(config, doc_id)
     except XuanjiReadError:
@@ -541,7 +665,15 @@ async def push_dirty_batch(config: IntegrationConfig, db: AsyncSession) -> dict:
     - ``missing``：断锚（已置 conflict，dirty 保留待人工裁）
     - ``failed``：写通道失败（dirty 保留，下一轮自动重试）
     - ``kept_dirty``：跑完仍脏的条数（= ``missing + failed``），给 UI 显示「还剩几条待回写」
+
+    **属主过滤（t4-xjsync-owner）**：只处理「锚点属主 == ``config.user_id``」的条目；
+    其它属主（含 NULL 未认领）的条目既不推、也不清 dirty——脏标记留给属主自己的配置，
+    否则同租户任何人都能借自己的配置把别人的镜像正文推到配置属主的璇玑库。
     """
+    config_owner = getattr(config, "user_id", None)
+    if config_owner is None:
+        logger.warning("璇玑脏条目批量回写跳过：配置缺 user_id，无法判定条目属主")
+        return {"pushed": 0, "missing": 0, "failed": 0, "kept_dirty": 0}
     rows = (
         await db.execute(
             select(LibraryItem).where(
@@ -549,6 +681,7 @@ async def push_dirty_batch(config: IntegrationConfig, db: AsyncSession) -> dict:
                 LibraryItem.xj_doc_id != "",
                 LibraryItem.xj_local_dirty.is_(True),
                 LibraryItem.xj_conflict.is_(False),
+                LibraryItem.xj_owner_user_id == config_owner,
             )
         )
     ).scalars().all()
@@ -570,6 +703,9 @@ async def push_after_save(item_id: int, user_id: int) -> None:
 
     - 自建 ``SessionLocal``：后台任务跑时请求 session 已关，绝不能复用
     - 未启用同步 / 未配 url / 条目无锚 / 条目已删 → 静默返回
+    - **只有锚点属主本人保存才回写（t4-xjsync-owner）**：``user_id`` 不是条目锚点属主
+      （含属主 NULL 的历史条目）→ 直接返回，连配置都不查、绝不置冲突旗/清基线；
+      配置按**条目锚点属主**解析（而不是按「当前保存者」）
     - 全程 try/except 兜底，异常只 logging 一行：回写是锦上添花，绝不打扰保存本身
     - **不持 ``_SYNC_LOCK``**：单条目推送按标题幂等、重复无害；锁只护批量与全对账
     """
@@ -581,8 +717,17 @@ async def push_after_save(item_id: int, user_id: int) -> None:
             item = await db.get(LibraryItem, item_id)
             if item is None or not str(item.xj_doc_id or "").strip():
                 return
+            owner_id = getattr(item, "xj_owner_user_id", None)
+            if not _is_owner(item, user_id):
+                logger.info(
+                    "保存后回写跳过（条目 %s）：编辑者 %s 不是锚点属主 %r",
+                    item_id,
+                    user_id,
+                    owner_id,
+                )
+                return
             config = (
-                (await db.execute(select(IC).where(IC.user_id == user_id))).scalars().first()
+                (await db.execute(select(IC).where(IC.user_id == owner_id))).scalars().first()
             )
             if config is None or not config.xj_sync_enabled or not config.xuanji_url:
                 return

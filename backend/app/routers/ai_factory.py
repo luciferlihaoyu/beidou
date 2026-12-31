@@ -41,6 +41,7 @@ from ..deps import ensure_chapter_in_project, get_ai_config, get_current_user
 import logging
 
 from ..failure_kinds import classify_failure, empty_output_error
+from ..url_guard import UrlGuardError, ensure_public_http_url_async
 
 logger = logging.getLogger("beidou.ai_factory")
 
@@ -155,7 +156,8 @@ async def _chat_text(
     - ``delta.reasoning_content``（思考段）丢弃，一字不许混进正文；
     - 响应 content-type 不是 text/event-stream（网关忽略 stream 参数直接回 JSON）
       → 走原 JSON 解析兜底（_content_from_json_response）；
-    - 非 200 文案形状不变：``AI 接口返回 {status}: {body[:200]}``；
+    - 非 200 文案形状：``AI 接口返回 {status}``（SSRF 审计 F-949fb92f63 后不再回显
+      上游 body，只保留状态码前缀——错误分类与「AI 接口返回 NNN」的既有断言不受影响）；
     - 上游中途断流/空内容 → empty_output_error（断流已收到的半截正文也整段弃用，
       绝不把半章当成品返回）；
     - 超时仍走 llm_timeouts.openai_timeout(json_seconds())，不新增裸超时。
@@ -165,10 +167,19 @@ async def _chat_text(
     """
     url = _normalize_base(config.base_url) + "/v1/chat/completions"
     headers = {"Authorization": f"Bearer {config.api_key}"}
+    # SSRF 审计（F-949fb92f63）：AIConfig.base_url 出站前过统一守卫（保存入口已校验一次，
+    # 这里是每次抓取前的复核）；下面的非 200 文案也改成只带状态码，不再回显上游 body。
+    try:
+        await ensure_public_http_url_async(url)
+    except UrlGuardError as exc:
+        raise HTTPException(400, f"AI 接口地址校验失败：{exc}")
     # 统一走 llm_timeouts：默认 15 分钟。这些任务一次要吐几千字结构化 JSON，
     # 思考型模型 3 分钟很正常，短超时会让用户看到「点了一键生成，过一会儿什么都没有」。
     # （解析器必须内联写在 AsyncClient(...) 实参处：AST 契约测试按调用点表达式钉超时。）
-    async with httpx.AsyncClient(timeout=llm_timeouts.openai_timeout(llm_timeouts.json_seconds())) as client:
+    async with httpx.AsyncClient(
+        timeout=llm_timeouts.openai_timeout(llm_timeouts.json_seconds()),
+        follow_redirects=False,  # SSRF 审计：用户配置端点的重定向不自动跟随
+    ) as client:
         first_round_measurements: dict | None = None
         # A5：第二轮预算由**第一轮的实测思考量**决定，所以不能在循环开头就算死——
         # 原先这里固定 max_tokens*2，于是 400 的结算段只能拿到 800，而思考本身要 1300+ 字，
@@ -210,10 +221,18 @@ async def _chat_text(
                     payload["reasoning_effort"] = "minimal"
                 async with client.stream("POST", url, json=payload, headers=headers) as resp:
                     if resp.status_code != 200:
-                        body = (await resp.aread()).decode(errors="ignore")[:200]
                         if 400 <= resp.status_code < 500 and send_stream_options:
                             continue  # 大概率是网关不认 stream_options：去掉重试一次
-                        raise HTTPException(502, f"AI 接口返回 {resp.status_code}: {body}")
+                        # SSRF 审计（F-949fb92f63）：归因与展示分家——内部归因照旧读
+                        # body（nightly 的 job.last_error_code 靠它分类），异常文案只带
+                        # 状态码+分类码，绝不回显 body 片段。
+                        try:
+                            excerpt = (await resp.aread()).decode(errors="ignore")[:500]
+                        except httpx.HTTPError:
+                            excerpt = ""
+                        info = classify_failure(f"{resp.status_code} {excerpt}")
+                        suffix = f"（分类 {info.code}）" if info.code != "unknown" else ""
+                        raise HTTPException(502, f"AI 接口返回 {resp.status_code}{suffix}")
                     content_type = (resp.headers.get("content-type") or "").lower()
                     if "text/event-stream" not in content_type:
                         # 必须的兜底：网关忽略 stream 参数直接回 JSON → 原解析分支。
@@ -951,6 +970,26 @@ async def delete_project(
 # ---------- 阶段 1：立项（book_spec 八字段，参考 GOAT）----------
 
 
+# 尺寸审计（F-9709522319）：book_spec 序列化 JSON 的入库上限。正常立项八字段
+# 序列化后几百字～几 KB；book_spec: dict 在 pydantic 里不设界，不挡的话一个
+# 巨型 dict 会被整份 json.dumps 塞进共享库（与其它有界字段同一取向）。
+BOOK_SPEC_MAX_CHARS = 20_000
+
+
+def _dump_book_spec(spec: dict, *, status: int = 400, prefix: str = "立项设定") -> str:
+    """序列化立项 JSON 并设入库上限；超限按调用方语境返回（作者输入→400，AI 输出→502）。
+
+    三处落库点共用（AI 生成立项 / 草案自动保存 / 确认立项），口径只有这一份。
+    """
+    raw = json.dumps(spec, ensure_ascii=False)
+    if len(raw) > BOOK_SPEC_MAX_CHARS:
+        raise HTTPException(
+            status,
+            f"{prefix}序列化后 {len(raw)} 字，超出 {BOOK_SPEC_MAX_CHARS} 字上限，请精简后重试",
+        )
+    return raw
+
+
 def _default_kb_query(spec: dict) -> str:
     """t4：立项 book_spec → 默认璇玑检索词（书名 + genre + theme/premise 前 40 字，整段截 200）。
 
@@ -1089,7 +1128,7 @@ async def init_project(
         if kept.get("_title"):
             titles = spec.get("titles") if isinstance(spec.get("titles"), list) else []
             spec["titles"] = [kept["_title"]] + [t for t in titles if t != kept["_title"]][:2]
-    p.book_spec_json = json.dumps(spec, ensure_ascii=False)
+    p.book_spec_json = _dump_book_spec(spec, status=502, prefix="AI 输出的立项设定")  # AI 输出过大按上游故障报
     if spec.get("genre") and not p.genre:
         p.genre = str(spec["genre"])[:50]
     if not (p.kb_query or "").strip():  # t4：立项即预填璇玑检索词，新项目开箱启用知识源召回
@@ -1117,7 +1156,7 @@ async def save_book_spec_draft(
     if data.title.strip():
         titles = spec.get("titles") if isinstance(spec.get("titles"), list) else []
         spec["titles"] = [data.title.strip()] + [t for t in titles if t != data.title.strip()][:2]
-    p.book_spec_json = json.dumps(spec, ensure_ascii=False)
+    p.book_spec_json = _dump_book_spec(spec)  # 尺寸审计（F-9709522319）：入库前设上限
     if isinstance(spec.get("genre"), str) and spec["genre"].strip():
         p.genre = spec["genre"].strip()[:50]
     await db.commit()
@@ -1137,7 +1176,7 @@ async def confirm_book_spec(
     p = await _get_project(project_id, user, db)
     if p.status not in ("draft", "setup"):
         raise HTTPException(400, f"当前状态 {p.status} 不能修改立项")
-    p.book_spec_json = json.dumps(data.book_spec, ensure_ascii=False)
+    p.book_spec_json = _dump_book_spec(data.book_spec)  # 尺寸审计（F-9709522319）：入库前设上限
     if not (p.kb_query or "").strip():  # t4：确认立项即预填璇玑检索词（已有值不覆盖）
         p.kb_query = _default_kb_query(data.book_spec)
     if p.novel_id is None:
@@ -2940,8 +2979,14 @@ async def retry_failed_jobs(
     return {"queued": len(picked), "job_ids": [j.id for j in picked], **({"status": status} if status else {})}
 
 
+# 尺寸审计（F-9709522319）：定稿正文的入库上限。单章目标最高 20000 字、超长
+# 拆分最多拆 4 份（chapter_split），合法定稿正文顶格约十几万字；500_000 字符
+# 留有数倍余量，同时挡住把共享库当免费存储的巨型请求体。
+FINALIZE_CONTENT_MAX_CHARS = 500_000
+
+
 class FinalizeIn(BaseModel):
-    content_text: str = Field(min_length=20)  # 客户端收集的 AI 纯文本输出
+    content_text: str = Field(min_length=20, max_length=FINALIZE_CONTENT_MAX_CHARS)  # 客户端收集的 AI 纯文本输出
 
 
 @router.post("/projects/{project_id}/jobs/{job_id}/finalize")

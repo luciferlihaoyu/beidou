@@ -12,6 +12,7 @@ from .. import llm_timeouts
 from ..db import get_db
 from ..deps import get_ai_config, get_current_user, get_owned_novel
 from ..models import Chapter, Character, CharacterRelation, Novel, User, Volume
+from ..url_guard import UrlGuardError, ensure_public_http_url_async
 from ..utils import order_chapters, strip_html
 from .ai import SYSTEM_PROMPT, _normalize_base
 
@@ -179,6 +180,12 @@ async def extract_relations(
         "关系是有方向的（from 对 to 的关系）；最多输出 15 条；没有把握的关系不要输出。"
     )
     url = _normalize_base(config.base_url) + "/v1/chat/completions"
+    # SSRF 审计（X-31d2229198 共用校验器）：出站前复核用户配置的 base_url；
+    # 下面的非 200 文案也改成只带状态码，不回显上游 body。
+    try:
+        await ensure_public_http_url_async(url)
+    except UrlGuardError as exc:
+        raise HTTPException(400, f"AI 接口地址校验失败：{exc}")
     payload = {
         "model": config.model,
         "messages": [
@@ -190,14 +197,16 @@ async def extract_relations(
     }
     try:
         # 关系抽取是辅助 LLM 任务（非流式，一次要吐完整 JSON）：统一走 AUX 口径
-        async with httpx.AsyncClient(timeout=llm_timeouts.openai_timeout(llm_timeouts.aux_seconds())) as client:
+        async with httpx.AsyncClient(
+            timeout=llm_timeouts.openai_timeout(llm_timeouts.aux_seconds()), follow_redirects=False
+        ) as client:
             resp = await client.post(
                 url, json=payload, headers={"Authorization": f"Bearer {config.api_key}"}
             )
     except httpx.HTTPError as exc:
         raise HTTPException(400, f"无法连接 AI 接口: {exc.__class__.__name__}")
     if resp.status_code != 200:
-        raise HTTPException(400, f"AI 接口返回 {resp.status_code}: {resp.text[:200]}")
+        raise HTTPException(400, f"AI 接口返回 {resp.status_code}")
     try:
         content = resp.json()["choices"][0]["message"]["content"]
     except (KeyError, IndexError, ValueError):

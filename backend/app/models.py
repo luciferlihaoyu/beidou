@@ -17,6 +17,10 @@ class User(Base):
     username: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     password_hash: Mapped[str] = mapped_column(String(256))
     role: Mapped[str] = mapped_column(String(16), default="author")  # admin / author
+    # SSO 外部身份稳定标识（t2-sso-sub-binding）：天宫票的 sub。可空 = 本地密码
+    # 账号（从未 SSO 登录）或存量老用户（首次 SSO 登录时回填）。同 username 的
+    # 不同 sub 不得共用账号（401），本地账号身份只认 sub，不认 username 字符串。
+    sso_sub: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
 
 
@@ -270,6 +274,10 @@ class LibraryItem(Base):
     xj_doc_updated_at: Mapped[str] = mapped_column(String(40), default="")  # 上次同步时的璇玑 updatedAt 基线
     xj_local_dirty: Mapped[bool] = mapped_column(default=False)  # 本地已改、尚未回写璇玑
     xj_conflict: Mapped[bool] = mapped_column(default=False)  # 两边都改，待人工裁决（两边暂不动）
+    # t4-xjsync-owner：镜像锚点属主 = 入站镜像创建时那份 IntegrationConfig 的 user_id。
+    # 可空 = 历史存量未认领（出方向 fail-closed：不推、不清 dirty，入站命中锚点后认领）。
+    # 故意不建 FK：SQLite 存量库靠 db._ensure_column 追加列，与既有 xj_* 列同口径。
+    xj_owner_user_id: Mapped[int | None] = mapped_column(nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)
 
