@@ -100,6 +100,8 @@ class WorldviewEntry(Base):
     category: Mapped[str] = mapped_column(String(50), default="其他")  # 势力 / 地理 / 历史 / 规则 / 其他
     title: Mapped[str] = mapped_column(String(200))
     content: Mapped[str] = mapped_column(Text, default="")
+    # 批次五 t6：年代（自由文本，如"太古三年""开朝300年"）；"" = 未标年代，大事时间轴排序用
+    era: Mapped[str] = mapped_column(String(50), default="")
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
 
 

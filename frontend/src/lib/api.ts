@@ -255,6 +255,8 @@ export interface WorldviewEntry {
   category: string;
   title: string;
   content: string;
+  /** 批次五 t6：年代（自由文本，如"太古三年"）；"" = 未标年代（时间轴排最后） */
+  era: string;
 }
 
 export interface Foreshadowing {

@@ -105,6 +105,8 @@ class WorldviewIn(BaseModel):
     category: str = Field(default="其他", max_length=50)
     title: str = Field(min_length=1, max_length=200)
     content: str = ""
+    # 批次五 t6：年代（自由文本，如"太古三年""开朝300年"）；不传落 ""，向后兼容
+    era: str = Field(default="", max_length=50)
 
 
 class WorldviewOut(WorldviewIn):
@@ -115,8 +117,12 @@ class WorldviewOut(WorldviewIn):
 
 @router.get("/worldview", response_model=list[WorldviewOut])
 async def list_worldview(novel: Novel = Depends(get_owned_novel), db: AsyncSession = Depends(get_db)):
+    # 批次五 t6：era 升序在前、空 era 排最后、同 era 内按 id 稳定（原排序为纯 id 升序，
+    # 无分组语义；前端 category 分组由 filter 保序承接，组内即此顺序）——大事时间轴视图直用此序
     result = await db.execute(
-        select(WorldviewEntry).where(WorldviewEntry.novel_id == novel.id).order_by(WorldviewEntry.id)
+        select(WorldviewEntry)
+        .where(WorldviewEntry.novel_id == novel.id)
+        .order_by(WorldviewEntry.era == "", WorldviewEntry.era, WorldviewEntry.id)
     )
     return result.scalars().all()
 

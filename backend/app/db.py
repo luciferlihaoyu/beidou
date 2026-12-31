@@ -201,6 +201,8 @@ async def _migrate():
         await _ensure_column(conn, "foreshadowings", "planted_chapter_no", "INTEGER")
         await _ensure_column(conn, "foreshadowings", "resolution_note", "TEXT NOT NULL DEFAULT ''")
         await _ensure_column(conn, "foreshadowings", "linked_character_id", "INTEGER")
+        # 批次五 t6 世界观年代：worldview_entries 补 era 列（自由文本年代，"" = 未标年代）
+        await _ensure_column(conn, "worldview_entries", "era", "TEXT NOT NULL DEFAULT ''")
         # 章节快照/存稿点表（t4-snapshots）。CREATE TABLE IF NOT EXISTS 自身幂等。
         await conn.execute(
             text(

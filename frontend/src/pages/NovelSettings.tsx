@@ -160,11 +160,16 @@ function CharactersTab({ novelId }: { novelId: number }) {
 
 /* ---------------- 世界观 ---------------- */
 
+/** 批次五 t6：era 徽标（照伏笔章号徽标配方）；空 era 用灰字降级（照"未挂章"配方） */
+const WV_ERA_BADGE = "rounded border border-border px-1.5 py-0.5 text-[11px] tnum";
+const WV_ERA_BADGE_EMPTY = "rounded border border-border px-1.5 py-0.5 text-[11px] text-muted-foreground";
+
 function WorldviewTab({ novelId }: { novelId: number }) {
   const [items, setItems] = useState<WorldviewEntry[]>([]);
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState<WorldviewEntry | null>(null);
-  const [form, setForm] = useState({ category: "其他", title: "", content: "" });
+  const [view, setView] = useState<"列表" | "时间轴">("列表");
+  const [form, setForm] = useState({ category: "其他", title: "", content: "", era: "" });
 
   const load = useCallback(() => {
     api.get<WorldviewEntry[]>(`/api/novels/${novelId}/settings/worldview`).then(setItems).catch((e) => toast.error(e.message));
@@ -190,9 +195,53 @@ function WorldviewTab({ novelId }: { novelId: number }) {
 
   return (
     <div>
-      <TabHeader title="世界观" count={items.length} onAdd={() => { setEditing(null); setForm({ category: "其他", title: "", content: "" }); setOpen(true); }} />
+      <TabHeader title="世界观" count={items.length} onAdd={() => { setEditing(null); setForm({ category: "其他", title: "", content: "", era: "" }); setOpen(true); }} />
+
+      {/* 列表 / 时间轴视图切换（照伏笔筛选 chips 配方） */}
+      <div className="mb-3 flex flex-wrap gap-1.5">
+        {(["列表", "时间轴"] as const).map((v) => (
+          <button
+            key={v}
+            onClick={() => setView(v)}
+            className={`rounded-full border px-2.5 py-0.5 text-xs transition-colors ${
+              view === v
+                ? "border-primary bg-primary text-primary-foreground"
+                : "border-border text-muted-foreground hover:bg-muted"
+            }`}
+          >
+            {v}
+          </button>
+        ))}
+      </div>
+
       {items.length === 0 ? (
         <EmptyHint text="记录势力、地理、规则等设定" />
+      ) : view === "时间轴" ? (
+        /* 时间轴视图：后端已按 era 升序（空最后、同 era 内 id 稳定）返回，直用此序竖排。
+           左侧圆点+竖线纯 CSS 零依赖；content 截断配 title 悬停看全文（克制做法）。 */
+        <div className="relative space-y-3 pl-6">
+          <div className="absolute bottom-3 left-[7px] top-3 w-px bg-border" aria-hidden />
+          {items.map((w) => (
+            <div key={w.id} className="relative">
+              <span className="absolute -left-6 top-[19px] h-3.5 w-3.5 rounded-full border-2 border-primary bg-background" aria-hidden />
+              <div className="rounded-lg border border-border bg-card p-4">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {w.era ? (
+                    <span className={WV_ERA_BADGE}>{w.era}</span>
+                  ) : (
+                    <span className={WV_ERA_BADGE_EMPTY}>未标年代</span>
+                  )}
+                  <span className="font-medium">{w.title}</span>
+                </div>
+                {w.content && (
+                  <p className="mt-1.5 truncate text-sm leading-6 text-muted-foreground" title={w.content}>
+                    {w.content}
+                  </p>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
       ) : (
         <div className="space-y-6">
           {grouped.map((g) => (
@@ -202,9 +251,12 @@ function WorldviewTab({ novelId }: { novelId: number }) {
                 {g.list.map((w) => (
                   <div key={w.id} className="rounded-lg border border-border bg-card p-4">
                     <div className="flex items-start justify-between">
-                      <span className="font-medium">{w.title}</span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-medium">{w.title}</span>
+                        {w.era && <span className={WV_ERA_BADGE}>{w.era}</span>}
+                      </div>
                       <ItemMenu
-                        onEdit={() => { setEditing(w); setForm({ category: w.category, title: w.title, content: w.content }); setOpen(true); }}
+                        onEdit={() => { setEditing(w); setForm({ category: w.category, title: w.title, content: w.content, era: w.era ?? "" }); setOpen(true); }}
                         onDelete={async () => {
                           if (window.confirm(`删除「${w.title}」？`)) {
                             await api.delete(`/api/novels/${novelId}/settings/worldview/${w.id}`);
@@ -240,6 +292,10 @@ function WorldviewTab({ novelId }: { novelId: number }) {
                 <Label>标题</Label>
                 <Input value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} />
               </div>
+            </div>
+            <div className="space-y-2">
+              <Label>年代</Label>
+              <Input value={form.era} onChange={(e) => setForm({ ...form, era: e.target.value })} placeholder="如：太古三年 / 开朝300年" />
             </div>
             <div className="space-y-2">
               <Label>内容</Label>
