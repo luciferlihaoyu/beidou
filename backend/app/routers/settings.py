@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..db import get_db
 from ..deps import get_owned_novel
-from ..models import Character, Foreshadowing, Novel, NovelTerm, OutlineNode, WorldviewEntry
+from ..models import Chapter, Character, Foreshadowing, Novel, NovelTerm, OutlineNode, WorldviewEntry
 
 logger = logging.getLogger("beidou.settings")
 
@@ -178,10 +178,49 @@ async def delete_worldview(item_id: int, novel: Novel = Depends(get_owned_novel)
 
 # ---------- 伏笔 ----------
 
+# 批次五 t2 新增的 4 个字段：PUT 未显式传入时保留原值（不随默认值覆盖）
+_FORESHADOW_PARTIAL_FIELDS = frozenset(
+    {"planted_chapter_id", "planted_chapter_no", "resolution_note", "linked_character_id"}
+)
+
+#: status 排序优先级：未回收最先、进行中其次、已回收沉底；未知值排在已回收之后
+_FORESHADOW_STATUS_RANK = {"未回收": 0, "进行中": 1, "已回收": 2}
+
+
+def foreshadowing_sort_key(item) -> tuple:
+    """伏笔列表排序键：(status 优先级, planted_chapter_no, id)。
+
+    - status：未回收=0 < 进行中=1 < 已回收=2，其他值排最后；
+    - 同状态内 planted_chapter_no 升序，None 排该组最后；
+    - 再按 id 升序稳定收尾。
+    """
+    status_rank = _FORESHADOW_STATUS_RANK.get(item.status, len(_FORESHADOW_STATUS_RANK))
+    no = item.planted_chapter_no
+    no_key = (no is None, no if no is not None else 0)
+    return (status_rank, no_key, item.id)
+
+
 class ForeshadowingIn(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     content: str = ""
     status: str = Field(default="未回收", max_length=20)
+    # 批次五 t2：埋设章节锚点 + 冗余章号 + 推进备注 + 关联人物（全部可选）
+    planted_chapter_id: int | None = None
+    planted_chapter_no: int | None = None
+    resolution_note: str = ""
+    linked_character_id: int | None = None
+
+
+async def _validate_foreshadow_refs(db: AsyncSession, novel: Novel, data: ForeshadowingIn) -> None:
+    """埋设章节/关联人物必须属于本书，别书或不存在一律 422。"""
+    if data.planted_chapter_id is not None:
+        chapter = await db.get(Chapter, data.planted_chapter_id)
+        if chapter is None or chapter.novel_id != novel.id:
+            raise HTTPException(422, "埋设章节不属于本书")
+    if data.linked_character_id is not None:
+        person = await db.get(Character, data.linked_character_id)
+        if person is None or person.novel_id != novel.id:
+            raise HTTPException(422, "关联人物不属于本书")
 
 
 class ForeshadowingOut(ForeshadowingIn):
@@ -192,16 +231,16 @@ class ForeshadowingOut(ForeshadowingIn):
 
 @router.get("/foreshadowings", response_model=list[ForeshadowingOut])
 async def list_foreshadowings(novel: Novel = Depends(get_owned_novel), db: AsyncSession = Depends(get_db)):
-    result = await db.execute(
-        select(Foreshadowing).where(Foreshadowing.novel_id == novel.id).order_by(Foreshadowing.id)
-    )
-    return result.scalars().all()
+    result = await db.execute(select(Foreshadowing).where(Foreshadowing.novel_id == novel.id))
+    # 批次五 t2：按 (status 优先级, 埋设章号, id) 排序，未处理的排前面
+    return sorted(result.scalars().all(), key=foreshadowing_sort_key)
 
 
 @router.post("/foreshadowings", response_model=ForeshadowingOut)
 async def create_foreshadowing(
     data: ForeshadowingIn, novel: Novel = Depends(get_owned_novel), db: AsyncSession = Depends(get_db)
 ):
+    await _validate_foreshadow_refs(db, novel, data)
     item = Foreshadowing(novel_id=novel.id, **data.model_dump())
     db.add(item)
     await db.commit()
@@ -216,7 +255,12 @@ async def update_foreshadowing(
     item = await db.get(Foreshadowing, item_id)
     if item is None or item.novel_id != novel.id:
         raise HTTPException(404, "伏笔不存在")
+    await _validate_foreshadow_refs(db, novel, data)
+    provided = data.model_fields_set
     for key, value in data.model_dump().items():
+        # t2 新增 4 字段：未显式传入时保留原值（显式传 null 才置空）；其余字段维持既有全量覆盖语义
+        if key in _FORESHADOW_PARTIAL_FIELDS and key not in provided:
+            continue
         setattr(item, key, value)
     await db.commit()
     await db.refresh(item)
