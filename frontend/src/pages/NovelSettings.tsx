@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { useParams } from "react-router";
-import { Check, GitBranch, Landmark, ListChecks, MoreHorizontal, PenLine, Plus, Share2, Trash2, Users } from "lucide-react";
+import { CalendarDays, Check, GitBranch, Landmark, ListChecks, MoreHorizontal, PenLine, Plus, Share2, Trash2, Users } from "lucide-react";
 import { toast } from "sonner";
 import AppShell from "@/components/AppShell";
 import OverviewCards from "@/components/OverviewCards";
@@ -12,9 +12,12 @@ import {
   type Foreshadowing,
   type Novel,
   type OutlineNode,
+  type PublishDateCheck,
+  type PublishPlan,
   type RevisionItem,
   type WorldviewEntry,
   listChapters,
+  publishPlanApi,
   revisionApi,
 } from "@/lib/api";
 import { Badge } from "@/components/ui/badge";
@@ -684,6 +687,262 @@ function RevisionTab({
   );
 }
 
+/* ---------------- 连载排期（批次五 t9） ---------------- */
+
+/** 周几中文名（口径与后端一致：date.weekday()+1，周一=1…周日=7） */
+const WEEKDAY_NAMES: Record<number, string> = {
+  1: "周一",
+  2: "周二",
+  3: "周三",
+  4: "周四",
+  5: "周五",
+  6: "周六",
+  7: "周日",
+};
+const WEEKDAY_NOS = [1, 2, 3, 4, 5, 6, 7];
+
+/** 表单态（weekdays 用数字数组承接 chips 多选，保存时序列化成 "3,6"） */
+interface ScheduleForm {
+  next_chapter_title: string;
+  target_words: string; // 输入框字符串；"" = 未填（保存时转 null）
+  weekdays: number[];
+  next_date: string;
+}
+
+function ScheduleTab({ novelId }: { novelId: number }) {
+  const [plan, setPlan] = useState<PublishPlan | null>(null);
+  const [open, setOpen] = useState(false);
+  const [form, setForm] = useState<ScheduleForm>({
+    next_chapter_title: "",
+    target_words: "",
+    weekdays: [],
+    next_date: "",
+  });
+  const [check, setCheck] = useState<PublishDateCheck | null>(null);
+
+  const load = useCallback(() => {
+    publishPlanApi
+      .get(novelId)
+      .then((p) => {
+        setPlan(p);
+        if (p === null) setOpen(false); // 计划被清（他端删除）时回到引导态
+      })
+      .catch((e) => toast.error(e.message));
+  }, [novelId]);
+  useEffect(load, [load]);
+
+  // 实时校验（t9 灵魂）：选中日期后立即调 check-date（后端按已保存计划判定）。
+  // alive 哨兵丢弃乱序慢响应；接口失败静默不显示（克制风格）。
+  useEffect(() => {
+    if (!open || !form.next_date) {
+      setCheck(null);
+      return;
+    }
+    let alive = true;
+    publishPlanApi
+      .checkDate(novelId, form.next_date)
+      .then((res) => {
+        if (alive) setCheck(res);
+      })
+      .catch(() => {
+        if (alive) setCheck(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [novelId, open, form.next_date]);
+
+  /** 表单当前所选更新日的中文名（结果行括号里的「设定更新日」） */
+  const plannedNames = [...form.weekdays]
+    .sort((a, b) => a - b)
+    .map((no) => WEEKDAY_NAMES[no])
+    .join("、");
+
+  function openForm() {
+    setForm(
+      plan
+        ? {
+            next_chapter_title: plan.next_chapter_title,
+            target_words: plan.target_words === null ? "" : String(plan.target_words),
+            weekdays: plan.weekdays.split(",").filter(Boolean).map(Number),
+            next_date: plan.next_date,
+          }
+        : { next_chapter_title: "", target_words: "", weekdays: [], next_date: "" }
+    );
+    setCheck(null);
+    setOpen(true);
+  }
+
+  function closeForm() {
+    setOpen(false);
+    setCheck(null);
+  }
+
+  /** 更新日 chips 多选：点选高亮/再点取消（照 t3 筛选 chips 配色，多选语义） */
+  function toggleWeekday(no: number) {
+    setForm((f) => ({
+      ...f,
+      weekdays: f.weekdays.includes(no) ? f.weekdays.filter((d) => d !== no) : [...f.weekdays, no],
+    }));
+  }
+
+  async function save() {
+    if (!form.next_chapter_title.trim()) return toast.error("请填写下一章标题");
+    if (form.weekdays.length === 0) return toast.error("请至少选择一个更新日");
+    if (!form.next_date) return toast.error("请选择下次更新日期");
+    const tw = form.target_words.trim();
+    if (tw && (!Number.isInteger(Number(tw)) || Number(tw) < 1)) {
+      return toast.error("单章目标字数需为不小于 1 的整数");
+    }
+    try {
+      await publishPlanApi.save(novelId, {
+        next_chapter_title: form.next_chapter_title.trim(),
+        target_words: tw === "" ? null : Number(tw),
+        weekdays: [...form.weekdays].sort((a, b) => a - b).join(","),
+        next_date: form.next_date,
+      });
+      toast.success("排期已保存");
+      closeForm();
+      load();
+    } catch (e) {
+      toast.error((e as Error).message);
+    }
+  }
+
+  const formBlock = (
+    <div className="space-y-4 rounded-lg border border-border bg-card p-4">
+      <div className="space-y-2">
+        <Label>下一章标题</Label>
+        <Input
+          value={form.next_chapter_title}
+          onChange={(e) => setForm({ ...form, next_chapter_title: e.target.value })}
+          placeholder="如：第九章 暗流"
+          maxLength={200}
+        />
+      </div>
+      <div className="grid grid-cols-2 gap-4">
+        <div className="space-y-2">
+          <Label>单章目标字数（可空）</Label>
+          <Input
+            type="number"
+            min={1}
+            value={form.target_words}
+            onChange={(e) => setForm({ ...form, target_words: e.target.value })}
+            placeholder="如 3000"
+          />
+        </div>
+        <div className="space-y-2">
+          <Label>下次更新日期</Label>
+          <Input
+            type="date"
+            value={form.next_date}
+            onChange={(e) => setForm({ ...form, next_date: e.target.value })}
+          />
+          {/* 实时校验结果行：符合=绿色 / 不符合=橙色 / 接口失败=静默不显示 */}
+          {check && (
+            <p
+              className={`text-xs leading-5 ${
+                check.ok ? "text-green-600 dark:text-green-400" : "text-orange-600 dark:text-orange-400"
+              }`}
+            >
+              {check.ok
+                ? `所选日期为${check.weekday_name}，符合设定更新频率（${plannedNames}）`
+                : `所选日期为${check.weekday_name}，不在设定更新日（${plannedNames}）`}
+            </p>
+          )}
+        </div>
+      </div>
+      <div className="space-y-2">
+        <Label>更新日（可多选）</Label>
+        <div className="flex flex-wrap gap-1.5">
+          {WEEKDAY_NOS.map((no) => (
+            <button
+              key={no}
+              type="button"
+              onClick={() => toggleWeekday(no)}
+              className={`rounded-full border px-2.5 py-0.5 text-xs transition-colors ${
+                form.weekdays.includes(no)
+                  ? "border-primary bg-primary text-primary-foreground"
+                  : "border-border text-muted-foreground hover:bg-muted"
+              }`}
+            >
+              {WEEKDAY_NAMES[no]}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="flex gap-2">
+        <Button size="sm" onClick={() => void save()}>
+          保存排期
+        </Button>
+        <Button size="sm" variant="ghost" onClick={closeForm}>
+          取消
+        </Button>
+      </div>
+    </div>
+  );
+
+  if (open) {
+    return (
+      <div>
+        <div className="mb-4">
+          <p className="text-sm text-muted-foreground">{plan ? "修改更新计划" : "设定更新计划"}</p>
+        </div>
+        {formBlock}
+      </div>
+    );
+  }
+
+  if (plan === null) {
+    // 引导态：说明用途 + 「开始排期」展开表单
+    return (
+      <div className="rounded-lg border border-dashed border-input py-16 text-center">
+        <p className="text-sm text-muted-foreground">还没设置连载排期</p>
+        <p className="mx-auto mt-1.5 max-w-md text-xs leading-5 text-muted-foreground">
+          定好每周哪几天更新、下一章写什么、单章目标多少字，再选下次更新日——
+          选日期时会实时告诉你那天是不是更新日。
+        </p>
+        <Button size="sm" variant="outline" className="mt-4 h-8" onClick={openForm}>
+          <CalendarDays className="mr-1 h-4 w-4" />
+          开始排期
+        </Button>
+      </div>
+    );
+  }
+
+  // 已设置：只读卡 + 「修改计划」展开表单
+  const plannedNamesRO = plan.weekdays
+    .split(",")
+    .filter(Boolean)
+    .map((n) => WEEKDAY_NAMES[Number(n)] ?? `周${n}`)
+    .join("、");
+  return (
+    <div>
+      <div className="mb-4 flex items-center justify-between">
+        <p className="text-sm text-muted-foreground">当前排期</p>
+        <Button size="sm" variant="outline" className="h-8" onClick={openForm}>
+          <PenLine className="mr-1 h-4 w-4" />
+          修改计划
+        </Button>
+      </div>
+      <div className="rounded-lg border border-border bg-card p-4">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="font-content text-base font-semibold">{plan.next_chapter_title}</span>
+          {plan.target_words !== null && (
+            <span className="rounded border border-border px-1.5 py-0.5 text-[11px] tnum">
+              目标 {plan.target_words} 字
+            </span>
+          )}
+        </div>
+        <div className="mt-3 space-y-1.5 text-sm">
+          <p className="text-muted-foreground">更新日：{plannedNamesRO}</p>
+          <p className="text-muted-foreground tnum">下次更新：{plan.next_date}</p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /* ---------------- 大纲 ---------------- */
 
 function OutlineTab({ novelId }: { novelId: number }) {
@@ -909,6 +1168,10 @@ export default function NovelSettings() {
                   </span>
                 )}
               </TabsTrigger>
+              <TabsTrigger value="schedule">
+                <CalendarDays className="mr-1.5 h-3.5 w-3.5" />
+                排期
+              </TabsTrigger>
             </TabsList>
             <TabsContent value="outline"><OutlineTab novelId={novelId} /></TabsContent>
             <TabsContent value="characters"><CharactersTab novelId={novelId} /></TabsContent>
@@ -918,6 +1181,7 @@ export default function NovelSettings() {
             <TabsContent value="revision">
               <RevisionTab novelId={novelId} items={revisionItems} reload={loadRevisionItems} />
             </TabsContent>
+            <TabsContent value="schedule"><ScheduleTab novelId={novelId} /></TabsContent>
           </Tabs>
         </div>
       </ScrollArea>

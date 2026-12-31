@@ -1,6 +1,6 @@
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
-from sqlalchemy import ForeignKey, Index, String, Text, UniqueConstraint
+from sqlalchemy import Date, ForeignKey, Index, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .db import Base
@@ -142,6 +142,30 @@ class RevisionItem(Base):
     novel_id: Mapped[int] = mapped_column(ForeignKey("novels.id", ondelete="CASCADE"), index=True)
     title: Mapped[str] = mapped_column(String(200))  # 要改什么
     done: Mapped[bool] = mapped_column(default=False)  # 勾选完成
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+
+class PublishPlan(Base):
+    """连载排期（批次五 t9）：一书一份更新计划。
+
+    - novel_id 列级 unique（一书一份计划），照 IntegrationConfig.user_id「每用户一行」
+      的 unique=True 先例；新表由 db.init_db 的 create_all 自动建（与 RevisionItem 同口径，
+      create_all 对 metadata 中每张表做存在性检查、缺才 CREATE TABLE），无需 _ensure_column。
+    - weekdays 口径：date.weekday()+1（周一=1…周日=7），存规范化逗号串（去重升序，
+      如 "3,6"）；解析/序列化是 routers/settings.py 模块级纯函数，测试可直接调。
+    - check-date 纯函数式判定：date.weekday()+1 ∈ 该书 weekdays 集合。
+    """
+
+    __tablename__ = "publish_plans"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    novel_id: Mapped[int] = mapped_column(
+        ForeignKey("novels.id", ondelete="CASCADE"), unique=True, index=True
+    )
+    next_chapter_title: Mapped[str] = mapped_column(String(200))  # 下一章标题
+    target_words: Mapped[int | None] = mapped_column(nullable=True)  # 单章目标字数；NULL=未填
+    weekdays: Mapped[str] = mapped_column(String(30), default="")  # 规范化逗号串，如 "3,6"
+    next_date: Mapped[date] = mapped_column(Date)  # 计划下次更新日
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
 
 

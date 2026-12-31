@@ -329,6 +329,48 @@ export const revisionApi = {
     api.delete<{ ok: boolean }>(`/api/novels/${novelId}/settings/revision-items/${id}`),
 };
 
+// ---------- 连载排期（批次五 t9） ----------
+
+/** 连载排期：一书一份更新计划（PUT 为 upsert，没有 id 也能建/改）。
+ *  weekdays 口径与后端一致：date.weekday()+1，周一=1…周日=7；存规范化逗号串（去重升序）。 */
+export interface PublishPlan {
+  id: number;
+  next_chapter_title: string;
+  /** 单章目标字数（null = 未填） */
+  target_words: number | null;
+  /** 如 "3,6" = 每周三、周六（去重升序的规范化串） */
+  weekdays: string;
+  /** 计划下次更新日（YYYY-MM-DD） */
+  next_date: string;
+}
+
+export interface PublishPlanIn {
+  next_chapter_title: string;
+  target_words?: number | null;
+  weekdays: string;
+  next_date: string;
+}
+
+/** GET /publish-plan/check-date?date=…：纯函数式判定所选日期是否命中更新日 */
+export interface PublishDateCheck {
+  ok: boolean;
+  /** date.weekday()+1 口径：周一=1…周日=7 */
+  weekday_no: number;
+  weekday_name: string;
+}
+
+export const publishPlanApi = {
+  /** 未设置过返回 null（前端据此区分「未设置」与「出错」） */
+  get: (novelId: number) =>
+    api.get<PublishPlan | null>(`/api/novels/${novelId}/settings/publish-plan`),
+  save: (novelId: number, data: PublishPlanIn) =>
+    api.put<PublishPlan>(`/api/novels/${novelId}/settings/publish-plan`, data),
+  checkDate: (novelId: number, date: string) =>
+    api.get<PublishDateCheck>(
+      `/api/novels/${novelId}/settings/publish-plan/check-date?date=${encodeURIComponent(date)}`
+    ),
+};
+
 /** 单章生成请求体（POST /api/ai-factory/projects/{id}/jobs/{id}/generate）。
  * 批次五 t4：resolve_foreshadowing_ids = 本章必收伏笔（设定页勾选），
  * 仅在非空时附带；缺省/空 = 后端行为与从前完全一致。 */

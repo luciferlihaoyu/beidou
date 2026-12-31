@@ -1,15 +1,26 @@
-"""设定系统：角色 / 世界观 / 伏笔 / 大纲树。"""
+"""设定系统：角色 / 世界观 / 伏笔 / 大纲树 / 连载排期。"""
 
 import logging
+from datetime import date
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..db import get_db
 from ..deps import get_owned_novel
-from ..models import Chapter, Character, Foreshadowing, Novel, NovelTerm, OutlineNode, RevisionItem, WorldviewEntry
+from ..models import (
+    Chapter,
+    Character,
+    Foreshadowing,
+    Novel,
+    NovelTerm,
+    OutlineNode,
+    PublishPlan,
+    RevisionItem,
+    WorldviewEntry,
+)
 
 logger = logging.getLogger("beidou.settings")
 
@@ -377,6 +388,112 @@ async def delete_revision_item(
     await db.delete(item)
     await db.commit()
     return {"ok": True}
+
+
+# ---------- 连载排期（批次五 t9） ----------
+
+#: 周几中文名（口径：date.weekday()+1，周一=1…周日=7）
+WEEKDAY_NAMES = {1: "周一", 2: "周二", 3: "周三", 4: "周四", 5: "周五", 6: "周六", 7: "周日"}
+
+
+def parse_weekdays(raw: str) -> list[int]:
+    """把用户输入的更新日解析成去重升序的 1~7 整数列表；非法抛 ValueError。
+
+    - 逗号分隔、每项可带空白（"3, 6" → [3, 6]）；
+    - 允许重复（"3,3" 去重后 → [3]），但去重后至少要剩 1 个（空串/纯空白 → ValueError）；
+    - 每项必须是 1~7 的整数（"0,8"/"abc"/"3.5"/"3,,6"/"3,6," → ValueError）。
+    模块级纯函数：测试不经路由直接调（test_b9 用例 1）。
+    """
+    days: set[int] = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            raise ValueError("更新日格式不正确：不能有空项（形如 '3,,6' 或以逗号结尾）")
+        try:
+            no = int(part)
+        except ValueError:
+            raise ValueError(f"更新日只能是 1~7 的整数，收到「{part}」") from None
+        if not 1 <= no <= 7:
+            raise ValueError(f"更新日只能在周一(1)~周日(7) 之间，收到「{part}」")
+        days.add(no)
+    if not days:
+        raise ValueError("请至少选择一个更新日")
+    return sorted(days)
+
+
+def serialize_weekdays(days) -> str:
+    """把更新日集合序列化成规范化逗号串（去重升序，如 "3,6"）；与 parse_weekdays 互逆。"""
+    return ",".join(str(no) for no in sorted(set(days)))
+
+
+def _normalized_weekdays_or_422(raw: str) -> str:
+    """校验并规范化 weekdays；非法 → 422（错误信息即 parse_weekdays 的中文原因）。"""
+    try:
+        return serialize_weekdays(parse_weekdays(raw))
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+class PublishPlanIn(BaseModel):
+    next_chapter_title: str = Field(min_length=1, max_length=200)
+    target_words: int | None = Field(default=None, ge=1)  # 可空；填了须 ≥1
+    weekdays: str = Field(min_length=1, max_length=100)  # 格式由 parse_weekdays 校验
+    next_date: date  # pydantic 校验合法日期，非法格式 → 422
+
+
+class PublishPlanOut(PublishPlanIn):
+    id: int
+
+    model_config = {"from_attributes": True}
+
+
+@router.get("/publish-plan", response_model=PublishPlanOut | None)
+async def get_publish_plan(novel: Novel = Depends(get_owned_novel), db: AsyncSession = Depends(get_db)):
+    """返回本书排期；没设置过返回 null（前端要区分「未设置」与「出错」，不是 404）。"""
+    result = await db.execute(select(PublishPlan).where(PublishPlan.novel_id == novel.id))
+    return result.scalars().first()
+
+
+@router.put("/publish-plan", response_model=PublishPlanOut)
+async def put_publish_plan(
+    data: PublishPlanIn, novel: Novel = Depends(get_owned_novel), db: AsyncSession = Depends(get_db)
+):
+    """upsert：没有就建、有就更新（novel_id unique 保证一书至多一行）。"""
+    weekdays = _normalized_weekdays_or_422(data.weekdays)
+    result = await db.execute(select(PublishPlan).where(PublishPlan.novel_id == novel.id))
+    plan = result.scalars().first()
+    if plan is None:
+        plan = PublishPlan(novel_id=novel.id)
+        db.add(plan)
+    plan.next_chapter_title = data.next_chapter_title
+    plan.target_words = data.target_words
+    plan.weekdays = weekdays
+    plan.next_date = data.next_date
+    await db.commit()
+    await db.refresh(plan)
+    return plan
+
+
+@router.get("/publish-plan/check-date")
+async def check_publish_date(
+    novel: Novel = Depends(get_owned_novel),
+    db: AsyncSession = Depends(get_db),
+    day: date = Query(..., alias="date"),  # ?date=YYYY-MM-DD；pydantic 解析，非法 → 422
+):
+    """纯函数式校验：day.weekday()+1 是否命中该书计划的 weekdays 集合。
+
+    计划未设置时 weekdays 视为空 → ok 恒 False，如实返回不报错。
+    plan.weekdays 只经 PUT 规范化写入，parse 不会抛错。
+    """
+    result = await db.execute(select(PublishPlan).where(PublishPlan.novel_id == novel.id))
+    plan = result.scalars().first()
+    planned = parse_weekdays(plan.weekdays) if plan is not None else []
+    weekday_no = day.weekday() + 1
+    return {
+        "ok": weekday_no in planned,
+        "weekday_no": weekday_no,
+        "weekday_name": WEEKDAY_NAMES[weekday_no],
+    }
 
 
 # ---------- 常用词（写作用语库） ----------
