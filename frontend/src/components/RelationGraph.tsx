@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Loader2, Plus, Sparkles, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { api, type Character, type CharacterRelation } from "@/lib/api";
+import CharacterProfileDialog from "@/components/CharacterProfileDialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -42,13 +43,15 @@ interface NodePos {
  * 人物关系图（C 级）：纯 SVG 环形布局。
  * - 度数最高（或 role 含「主角」）的角色放中心，其余均匀分布在圆周上
  * - 边：manual 实线 / ai 虚线，中点显示关系标签，<title> 悬停显示说明
- * - 点击节点高亮与之相关的边，再次点击取消
+ * - 点击节点：高亮与之相关的边，并弹出人物档案卡（CharacterProfileDialog，批次五 t5）；关闭弹窗即取消高亮
  */
 export default function RelationGraph({ novelId }: { novelId: number }) {
   const [characters, setCharacters] = useState<Character[]>([]);
   const [relations, setRelations] = useState<CharacterRelation[]>([]);
   const [extracting, setExtracting] = useState(false);
   const [selectedNode, setSelectedNode] = useState<number | null>(null);
+  const [profileChar, setProfileChar] = useState<Character | null>(null);
+  const [profileOpen, setProfileOpen] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
   const [form, setForm] = useState({ from: "", to: "", relation: "", description: "" });
 
@@ -226,7 +229,12 @@ export default function RelationGraph({ novelId }: { novelId: number }) {
                   key={n.id}
                   opacity={dimmed ? 0.35 : 1}
                   className="cursor-pointer"
-                  onClick={() => setSelectedNode(active ? null : n.id)}
+                  onClick={() => {
+                    // 保留原有高亮行为（点谁亮谁的相关边），同时弹出人物档案卡
+                    setSelectedNode(n.id);
+                    setProfileChar(characters.find((c) => c.id === n.id) ?? null);
+                    setProfileOpen(true);
+                  }}
                 >
                   <title>{`${n.name}（${n.role}）`}</title>
                   <circle
@@ -252,7 +260,7 @@ export default function RelationGraph({ novelId }: { novelId: number }) {
             })}
           </svg>
           <p className="border-t border-border px-4 py-2 text-xs text-muted-foreground">
-            实线 = 手动添加，虚线 = AI 抽取；点击节点高亮相关关系
+            实线 = 手动添加，虚线 = AI 抽取；点击节点查看人物档案卡并高亮相关关系
           </p>
         </div>
       )}
@@ -354,6 +362,17 @@ export default function RelationGraph({ novelId }: { novelId: number }) {
           <DialogFooter><Button onClick={() => void addRelation()}>保存</Button></DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* 人物档案卡（批次五 t5）：点节点弹出；关闭时顺带清掉节点高亮 */}
+      <CharacterProfileDialog
+        novelId={novelId}
+        character={profileChar}
+        open={profileOpen}
+        onClose={() => {
+          setProfileOpen(false);
+          setSelectedNode(null);
+        }}
+      />
     </div>
   );
 }
