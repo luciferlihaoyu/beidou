@@ -198,6 +198,29 @@ class PublishSnapshot(Base):
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
 
 
+class HookEntry(Base):
+    """开头/结尾钩子库（批次六 c5）：开场钩/断章钩/结尾留扣的写作素材库。
+
+    - 全库共享的只读素材（种子灌入，作者可查可搜），与小说/用户无外键关系；
+    - category ∈ {opening, cliffhanger, ending}（中文映射见 hook_seed.CATEGORY_LABELS），
+      灌库层 fail-fast 校验（hook_seed.seed_hooks），模型层不设枚举约束（SQLite 无原生枚举）；
+    - 新表由 db.init_db 的 create_all 自动建（与 t8 RevisionItem / t9 PublishPlan /
+      t10 PublishSnapshot 同口径，create_all 对每张表做存在性检查、缺才 CREATE TABLE），
+      无需 _ensure_column。
+    - 幂等灌库空表才全量灌（hook_seed.seed_hooks，与 FTS 首次导入同款语义）：
+      重复启动不重复灌，非空表零覆盖。
+    """
+
+    __tablename__ = "hooks_library"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    category: Mapped[str] = mapped_column(String(20), index=True)  # opening / cliffhanger / ending
+    title: Mapped[str] = mapped_column(String(100))  # 钩子短名
+    technique: Mapped[str] = mapped_column(Text)  # 手法说明
+    example: Mapped[str] = mapped_column(Text)  # 网文示例（1-3 句）
+    adaptation_tips: Mapped[str] = mapped_column(Text)  # 改编要点（怎么套到自己的书）
+
+
 class NovelTerm(Base):
     """常用词/写作用语库：人名、地名、招式、法宝、口头禅等高频用词。
 
@@ -564,3 +587,5 @@ class CharacterRelation(Base):
     description: Mapped[str] = mapped_column(String(300), default="")
     source: Mapped[str] = mapped_column(String(10), default="manual")  # manual / ai
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+

@@ -461,6 +461,29 @@ export const termsApi = {
     api.delete<{ ok: boolean }>(`/api/novels/${novelId}/settings/terms/${id}`),
 };
 
+/** 开头/结尾钩子库条目（批次六 c5）：insert_text 由后端 format_hook_insert 生成，
+ *  前端直接插入编辑器光标处，不在前端复刻格式逻辑 */
+export interface HookEntry {
+  id: number;
+  category: "opening" | "cliffhanger" | "ending";
+  category_label: string;
+  title: string;
+  technique: string;
+  example: string;
+  adaptation_tips: string;
+  insert_text: string;
+}
+
+export const hooksApi = {
+  list: (category?: string, q?: string) => {
+    const params = new URLSearchParams();
+    if (category) params.set("category", category);
+    if (q && q.trim()) params.set("q", q.trim());
+    const qs = params.toString();
+    return api.get<HookEntry[]>(`/api/hooks${qs ? `?${qs}` : ""}`);
+  },
+};
+
 export interface AIConfig {
   id: number;
   name: string;

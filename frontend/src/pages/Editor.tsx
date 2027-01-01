@@ -25,6 +25,7 @@ import {
   Maximize2,
   Minimize2,
   MoreHorizontal,
+  Fish,
   NotebookText,
   PenLine,
   Plus,
@@ -70,6 +71,7 @@ import {
 import { normalizeParagraph } from "@/lib/punctRules";
 import { focusShortcutAction, loadFocusMode, saveFocusMode } from "@/lib/focusMode";
 import SnapshotPanel from "@/components/SnapshotPanel";
+import HooksPanel from "@/components/HooksPanel";
 import TermsPanel from "@/components/TermsPanel";
 import TiptapEditor, { type EditorHandle, type OutlineItem } from "@/components/TiptapEditor";
 import { useGlobalShortcuts } from "@/hooks/useGlobalShortcuts";
@@ -375,6 +377,8 @@ export default function Editor() {
   }, []);
   // 常用词面板
   const [termsOpen, setTermsOpen] = useState(false);
+  // 钩子库面板（批次六 c5）：开场钩/断章钩/结尾留扣素材，插入光标处
+  const [hooksOpen, setHooksOpen] = useState(false);
   const [reformatting, setReformatting] = useState(false);
   const [todayWords, setTodayWords] = useState(0);
   const [sessionChars, setSessionChars] = useState(0);
@@ -2589,6 +2593,16 @@ export default function Editor() {
                   >
                     <NotebookText className="h-3.5 w-3.5" />
                   </Button>
+                  {/* 钩子库：开场钩/断章钩/结尾留扣素材，插入光标处 */}
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className={`h-5 w-5 ${hooksOpen ? "text-primary" : ""}`}
+                    title="钩子库（开场钩 / 断章钩 / 结尾留扣）"
+                    onClick={() => setHooksOpen(true)}
+                  >
+                    <Fish className="h-3.5 w-3.5" />
+                  </Button>
                   {/* 标点符号快捷栏：常用中文标点一键插入 */}
                   <Button
                     variant="ghost"
@@ -3190,6 +3204,18 @@ export default function Editor() {
           }}
         />
       )}
+
+      {/* 钩子库面板（批次六 c5）：分类 tab + 搜索 + 条目卡 + 插入光标处。
+          insert_text 由后端 format_hook_insert 生成（【钩子·分类】提示行 + 示例），
+          insertAtCursor 按换行分段插入，每段都是可编辑纯文本 */}
+      <HooksPanel
+        open={hooksOpen}
+        onOpenChange={setHooksOpen}
+        onInsert={(hook) => {
+          editorRef.current?.insertAtCursor(hook.insert_text);
+          setHooksOpen(false);
+        }}
+      />
 
       {/* 常用词库面板：分类分组 + 点击插入光标处 + 增删改 */}
       <TermsPanel

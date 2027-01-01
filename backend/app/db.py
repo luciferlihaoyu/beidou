@@ -153,6 +153,17 @@ async def init_db():
             )
             await session.commit()
 
+    # 批次六 c5 钩子库种子：空表才全量灌（与 FTS 首次导入同款语义），幂等——
+    # 重复启动不重复灌，非空表零覆盖（语义见 hook_seed.seed_hooks）
+    from .hook_seed import seed_hooks
+
+    async with SessionLocal() as session:
+        added = await seed_hooks(session)
+        if added:
+            logging.getLogger("beidou.db").info(
+                "钩子库种子：新增 %s 条", added
+            )
+
 
 async def _ensure_column(conn, table: str, column: str, definition: str) -> None:
     """若表缺少指定列则 ALTER TABLE ADD COLUMN。幂等：每次启动都跑安全。
