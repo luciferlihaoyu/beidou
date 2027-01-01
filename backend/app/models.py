@@ -630,3 +630,30 @@ class EvidenceChain(Base):
     # ORDER BY seq 走它）。注意：SQLite 上 create_all 不会给已存在的旧表补约束，
     # 本表在批次六首次部署才建，无历史表。
     __table_args__ = (UniqueConstraint("novel_id", "seq", name="uq_evidence_chain_novel_seq"),)
+
+
+class EvidenceStamp(Base):
+    """外部可信时间戳盖章记录（批次六 c4，tier-2）：RFC-3161 手动选择性盖章。
+
+    - 每行 = 一次"把当前存证链锚点指纹送 TSA 盖章"的结果（L 2027-01-01 拍板手动
+      选择性盖章，**绝无自动/定时盖章**）；anchor_hash = sha256( 全链各环 hash 依序
+      + "|" + 总环数 )（格式写死在 evidence_stamp_service.ANCHOR_FIELD_SEP）。
+    - tsr_b64 存 TSA 返回的原始 TimeStampToken（base64）：回验时校验"可解析且
+      messageImprint 与 anchor_hash 一致"——**不校验 TSA 签名链/证书链**（未做），
+      gen_time 的可信度来自 TSA 背书。
+    - 免费公共 TSA 可用性不保证；盖章失败不落任何行（无半截状态），本地存证链不受影响；
+      只把 anchor_hash 这一个指纹发给 TSA，正文任何内容不出服务器。
+    - 新表由 db.init_db 的 create_all 自动建（evidence_chain / t8-t10 同口径，
+      无需 _ensure_column）。novel_id 保留 FK CASCADE：书的证据随书生灭。
+    """
+
+    __tablename__ = "evidence_stamps"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    novel_id: Mapped[int] = mapped_column(ForeignKey("novels.id", ondelete="CASCADE"), index=True)
+    anchor_hash: Mapped[str] = mapped_column(String(64))  # 盖章时的链锚点指纹（sha256 hex）
+    tsa_url: Mapped[str] = mapped_column(String(500))  # 本次实际调用的 TSA 地址（settings.beidou_tsa_url）
+    provider: Mapped[str] = mapped_column(String(32), default="rfc3161")  # 协议标识
+    tsr_b64: Mapped[str] = mapped_column(Text)  # 原始 TimeStampToken 的 base64（列表接口不外泄）
+    gen_time: Mapped[datetime] = mapped_column()  # TSA 回的时间（UTC；可信度来自 TSA 背书）
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)  # 本机盖章落库时刻

@@ -1412,3 +1412,41 @@ export const aiFactoryFailApi = {
       { count }
     ),
 };
+
+// ---------- 外部可信时间戳（批次六 c4，RFC-3161，手动选择性盖章） ----------
+
+/** 盖章记录（只元数据；TSR 令牌正文不外泄，回验走 verify 接口）。 */
+export interface EvidenceStamp {
+  id: number;
+  anchor_hash: string;
+  tsa_url: string;
+  provider: string;
+  /** TSA 回的时间（UTC ISO）——可信度来自 TSA 背书 */
+  gen_time: string;
+  /** 本机落库时刻（UTC ISO） */
+  created_at: string;
+}
+
+/** 回验结果：ok=false 时 gen_time 为 null（回验不过的时间不可采信），message 是中文说明。 */
+export interface EvidenceStampVerify {
+  ok: boolean;
+  gen_time: string | null;
+  message: string;
+}
+
+/** 手动盖章：把当前存证链的锚点指纹送 TSA 背书（一次一枚；**绝无自动/定时盖章**）。
+ *  空链/TSA 不可用/指纹不符等失败返回 422 中文说明，且不落任何行（本地存证链不受影响）。 */
+export function sealEvidenceChain(novelId: number): Promise<EvidenceStamp> {
+  return api.post<EvidenceStamp>(`/api/novels/${novelId}/evidence/seal`);
+}
+
+/** 该书的盖章记录列表（按盖章先后升序）。 */
+export function listEvidenceStamps(novelId: number): Promise<EvidenceStamp[]> {
+  return api.get<EvidenceStamp[]>(`/api/novels/${novelId}/evidence/stamps`);
+}
+
+/** 回验一条盖章记录：存档 TSR 可解析且 messageImprint 与锚点指纹一致。
+ *  完整 TSA 签名链/证书链校验未做（诚实边界见 EvidencePanel 文案）。 */
+export function verifyEvidenceStamp(novelId: number, stampId: number): Promise<EvidenceStampVerify> {
+  return api.post<EvidenceStampVerify>(`/api/novels/${novelId}/evidence/stamps/${stampId}/verify`);
+}

@@ -65,6 +65,11 @@ class Settings(BaseSettings):
     # 部署环境："production"/"prod" 时强制强凭据、拒绝弱默认（对齐天宫 local-auth-router 的加固）。
     beidou_env: str = "development"
 
+    # 外部可信时间戳（批次六 c4，RFC-3161）的 TSA 地址（环境变量 BEIDOU_TSA_URL）。
+    # 默认免费公共 TSA freetsa.org——**可用性不保证**（盖章失败返回 422、不写半截状态，
+    # 本地存证链不受影响）；部署方可换成自建/付费 TSA。只把链锚点指纹发给它，正文不出服务器。
+    beidou_tsa_url: str = "https://freetsa.org/tsr"
+
     # 章节生成的 token 额度上限（A3）：max_tokens 是天花板不是目标，真花钱取决于实际生成量。
     # 只在「模型失控长时间思考」时兜底，故给得比过去写死的 24000 宽（默认 64000）。
     chapter_budget_ceiling: int = 64000
