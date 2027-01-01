@@ -249,9 +249,27 @@ async def _migrate():
         )
         # 批次六 c2 存证链：(novel_id, seq) 唯一索引兜底。create_all 只给新表带约束，
         # 不会给"已存在但缺约束"的旧表补——这句幂等补上（表由 create_all 先建，必存在）。
-        await conn.execute(
-            text("CREATE UNIQUE INDEX IF NOT EXISTS uq_evidence_chain_novel_seq ON evidence_chain (novel_id, seq)")
-        )
+        # 建索引前先预检重复行：老库若已有重复 (novel_id, seq)（返工前并发 bug 的形状），
+        # CREATE UNIQUE INDEX 会抛 IntegrityError 冒泡到 init_db → **应用起不来**。
+        # 这里降级为"跳过 + 告警"，绝不自动删数据（去重是人工决策）；处理完重启即自动补建。
+        dup_rows = (
+            await conn.execute(
+                text(
+                    "SELECT novel_id, seq, COUNT(*) AS c FROM evidence_chain "
+                    "GROUP BY novel_id, seq HAVING c > 1"
+                )
+            )
+        ).all()
+        if dup_rows:
+            logger.warning(
+                "evidence_chain 有 %s 组重复 (novel_id, seq)，跳过唯一索引 "
+                "uq_evidence_chain_novel_seq（未删任何数据，需人工去重后重启自动补建）",
+                len(dup_rows),
+            )
+        else:
+            await conn.execute(
+                text("CREATE UNIQUE INDEX IF NOT EXISTS uq_evidence_chain_novel_seq ON evidence_chain (novel_id, seq)")
+            )
 
         # FTS5 全文搜索虚拟表（P3-1）
         from .search_fts import ensure_fts

@@ -592,3 +592,53 @@ async def test_append_link_rollback_does_not_break_put(world, monkeypatch):
     r = await client.get(_CHAIN_URL.format(nid=novel_a) + "/verify")
     await client.aclose()
     assert r.json() == {"ok": True, "broken_at": None, "total": 2}, "链必须自洽（2 环）"
+
+
+@pytest.mark.asyncio
+async def test_migrate_skips_unique_index_when_legacy_duplicates_exist(tmp_path, monkeypatch):
+    """老库已有重复 (novel_id, seq) 时，迁移必须跳过建唯一索引并告警，而不是让应用起不来。
+
+    终验 rv-c2-final 注 B 实测：`CREATE UNIQUE INDEX` 在有重复行的老库上抛 IntegrityError
+    冒泡到 init_db → 启动失败。修复=建索引前预检，重复则跳过（不自动删数据），人工去重后
+    重启自动补建。
+    """
+    import app.db as app_db
+    from sqlalchemy import text
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'c2dup.db'}")
+    async with engine.begin() as conn:
+        await conn.execute(
+            text(
+                "CREATE TABLE evidence_chain ("
+                "id INTEGER PRIMARY KEY, novel_id INTEGER NOT NULL, seq INTEGER NOT NULL, "
+                "hash TEXT, prev_hash TEXT, content_hash TEXT, title TEXT, created_at DATETIME)"
+            )
+        )
+        await conn.execute(
+            text("INSERT INTO evidence_chain (novel_id, seq, hash) VALUES (1, 1, 'a'), (1, 1, 'b')")
+        )
+    monkeypatch.setattr(app_db, "engine", engine)
+    monkeypatch.setattr(app_db, "SessionLocal", async_sessionmaker(engine, expire_on_commit=False))
+    try:
+        await app_db.init_db()  # 不得抛
+        async with engine.connect() as conn:
+            rows = (
+                await conn.execute(
+                    text("SELECT name FROM sqlite_master WHERE type='index' AND name='uq_evidence_chain_novel_seq'")
+                )
+            ).all()
+        assert rows == [], "有重复行时应跳过建唯一索引（且不自动删数据）"
+
+        # 人工去重后重启 → 自动补建唯一索引
+        async with engine.begin() as conn:
+            await conn.execute(text("DELETE FROM evidence_chain WHERE id = 2"))
+        await app_db.init_db()
+        async with engine.connect() as conn:
+            rows = (
+                await conn.execute(
+                    text("SELECT name FROM sqlite_master WHERE type='index' AND name='uq_evidence_chain_novel_seq'")
+                )
+            ).all()
+        assert len(rows) == 1, "去重后重启应自动补建唯一索引"
+    finally:
+        await engine.dispose()
