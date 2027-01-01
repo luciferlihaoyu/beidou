@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import censor
@@ -83,5 +83,19 @@ async def seed_censor_words(db: AsyncSession, novel_id: int) -> int:
         )
         added += 1
     if added:
-        await db.commit()
+        # 并发双击「载入种子词库」：两个请求看到同一份 existing 都去 add → 撞
+        # uq_censor_words_novel_word。这里按"撞了就重算"收口（与 add_word 捕
+        # IntegrityError 回 409 同族），不让一次并发变成 500。
+        from sqlalchemy.exc import IntegrityError
+
+        try:
+            await db.commit()
+        except IntegrityError:
+            await db.rollback()
+            total = (
+                await db.execute(select(func.count()).select_from(CensorWord).where(
+                    CensorWord.novel_id == novel_id
+                ))
+            ).scalar_one()
+            return max(total - len(existing), 0)
     return added

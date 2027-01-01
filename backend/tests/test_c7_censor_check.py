@@ -517,7 +517,7 @@ async def test_word_add_rejects_blank_and_unknown_category():
 
 
 @pytest.mark.asyncio
-async def test_word_add_idempotent_case_insensitive_duplicate():
+async def test_word_add_duplicate_is_409():
     engine, SL, owner_id, _, nid, _, _ = await _make_world("")
     _install_overrides(SL, owner_id)
     try:
@@ -692,6 +692,67 @@ async def test_library_rows_are_scoped_per_novel():
         async with AsyncClient(transport=transport, base_url="http://test") as c:
             assert (await c.post(_WORDS.format(nid=nid), json={"word": "甲乙丙丁"})).status_code == 200
             assert (await c.get(_WORDS.format(nid=nid_b))).json() == []
+    finally:
+        _clear_overrides()
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_word_update_builtin_category_is_rejected_422():
+    """内置词库里的词：PUT 改判类别必须 422（censor.py:193 的闸，此前零测试）。
+
+    评审 rv-c7-censor 探针实测行为正确但无回归保护；同类别传回仍 200（不误伤）。
+    """
+    engine, SL, owner_id, _, nid, _, _ = await _make_world("")
+    _install_overrides(SL, owner_id)
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as c:
+            r = await c.post(_WORDS.format(nid=nid), json={"word": "大麻"})
+            assert r.status_code == 200, r.text
+            wid = r.json()["id"]
+            assert r.json()["builtin"] is True
+            r = await c.put(_WORD.format(nid=nid, wid=wid), json={"category": "现实品牌"})
+            assert r.status_code == 422, r.text
+            # 同类别传回不误伤
+            r = await c.put(_WORD.format(nid=nid, wid=wid), json={"category": "毒品违禁"})
+            assert r.status_code == 200, r.text
+    finally:
+        _clear_overrides()
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_cross_novel_item_ids_are_404():
+    """同一 owner 用 A 书路径操作 B 书的 word_id / whitelist_id → 404（routers/censor.py:188/208/257）。
+
+    评审 rv-c7-censor 探针实测正确、测试未覆盖：test_cross_user_is_404_everywhere 只测了集合端点。
+    """
+    engine, SL, owner_id, _, nid_a, _, _ = await _make_world("")
+    # 再给同一 owner 建第二本书（别书隔离 = 按 novel 隔离，不只看 user）
+    async with SL() as s:
+        nb = Novel(user_id=owner_id, title="C7同主第二本")
+        s.add(nb)
+        await s.commit()
+        await s.refresh(nb)
+        nid_b = nb.id
+    _install_overrides(SL, owner_id)
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as c:
+            r = await c.post(_WORDS.format(nid=nid_b), json={"word": "丙丁"})
+            assert r.status_code == 200, r.text
+            wid_b = r.json()["id"]
+            r = await c.post(_WL.format(nid=nid_b), json={"word": "戊己"})
+            assert r.status_code == 200, r.text
+            wl_b = r.json()["id"]
+            # 用 A 书路径操作 B 书的 id
+            r = await c.put(_WORD.format(nid=nid_a, wid=wid_b), json={"enabled": False})
+            assert r.status_code == 404, r.text
+            r = await c.delete(_WORD.format(nid=nid_a, wid=wid_b))
+            assert r.status_code == 404, r.text
+            r = await c.delete(f"{_WL.format(nid=nid_a)}/{wl_b}")
+            assert r.status_code == 404, r.text
     finally:
         _clear_overrides()
     await engine.dispose()

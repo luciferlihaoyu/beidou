@@ -5,11 +5,21 @@
  * 按同一口径重建纯文本。这段换算错了会「跳到错误位置」，所以抽出来用脚本单测
  * （`scripts/test-censor-locate.ts`，跑法 `node scripts/test-censor-locate.ts`）。
  *
- * 口径（必须与后端 strip_html 对齐）：
- * - 块级节点之间插一个 "\n"（等价于 `doc.textBetween(0, size, "\n")`）——
- *   后端的 `</p>`/`</h1>` 等块级闭合标签就是转成 "\n" 的；
+ * 口径（**与后端 utils.strip_html 不完全一致**，这是已知事实，不是 bug）：
+ * - 块级节点之间插一个 "\n"（等价于 `doc.textBetween(0, size, "\n")`）；
  * - 行内文本逐字对应；分隔符没有文档位置（positions 里记 -1）；
  * - 只读遍历，不改文档。
+ *
+ * 与后端的 4 处已知分歧（后端 strip_html 是全仓共用函数，本批不动它）：
+ * 1. `<br>` / hard_break：后端转成 "\n"（`_BR_RE`），本函数**整个丢弃**（既非 text 也非 block）；
+ * 2. 空块 / 嵌套块：后端每个块级闭合标签都出一个 "\n"，本函数只在"已有文本且真的来了文本"时出一个；
+ *    于是 `<p>a</p><p></p><p>b</p>` 后端是 `a\n\nb`、本函数是 `a\nb`；
+ * 3. 行尾空白：后端逐行 rstrip，本函数原样保留；
+ * 4. 首尾换行：后端 strip("\n")，本函数不处理。
+ *
+ * 兜底：偏移对不上时 findWordRange 退到"按词首次出现"，再找不到返回 null（调用方提示"请重新检测"）。
+ * 因为 censor.check 对每个词只报**首次出现**，回退取到的通常正是同一处；偏移不符是预期路径，不是异常。
+ * 记录分歧的用例见 `scripts/test-censor-locate.ts`。
  */
 
 /** 文档节点里我们真正用到的两个属性（ProseMirror Node 的子集） */

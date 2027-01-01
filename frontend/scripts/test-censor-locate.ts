@@ -94,5 +94,26 @@ function makeDoc(paragraphs: string[]): DocLike {
   eq(findWordRange(idx, 0, "大麻"), null, "空文档找不到词");
 }
 
+// ---- 7. 记录已知分歧：空块（后端多一个 \n）→ 偏移对不上时靠首次出现回退 ----
+// 这不是 bug 断言，而是把「前后端口径不完全一致」钉成证据。
+// 注意：空段落**没有文本节点**时（真实 Tiptap 的形状），前端只在"已有文本且真的来了文本"
+// 才出一个 \n → 得到 "大麻\n大麻"；后端 strip_html("<p>大麻</p><p></p><p>大麻</p>") 是
+// "大麻\n\n大麻"，第二处 pos=4。
+{
+  const doc: DocLike = {
+    descendants(f) {
+      let pos = 0;
+      for (const p of ["大麻", "", "大麻"]) {
+        f({ isText: false, isBlock: true, text: null }, pos);
+        if (p.length > 0) f({ isText: true, isBlock: false, text: p }, pos + 1);
+        pos += 1 + p.length + 1;
+      }
+    },
+  };
+  const idx = buildPlainIndex(doc);
+  eq(idx.text, "大麻\n大麻", "前端：空块（无文本节点）不出多余 \n；后端 strip_html 是 大麻\\n\\n大麻");
+  eq(findWordRange(idx, 4, "大麻"), { from: 1, to: 3 }, "偏移不符 → 回退到首次出现，不跳错位置");
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);
