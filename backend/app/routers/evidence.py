@@ -4,19 +4,24 @@
 - GET  /api/novels/{novel_id}/evidence-chain/verify        服务端重算验链 → {ok, broken_at, total}；
 - POST /api/novels/{novel_id}/evidence/seal               手动把当前链锚点指纹送 TSA 盖章（c4）；
 - GET  /api/novels/{novel_id}/evidence/stamps             盖章记录列表（只元数据，不外泄 tsr_b64）；
-- POST /api/novels/{novel_id}/evidence/stamps/{id}/verify  回验一条存档 → {ok, gen_time, message}。
+- GET  /api/novels/{novel_id}/evidence/anchor             当前链锚点 → {anchor_hash, total}（c4 返工）；
+- POST /api/novels/{novel_id}/evidence/stamps/{id}/verify  回验一条存档 → {ok, gen_time, message,
+  anchor_matches_current_chain, current_anchor_hash}。
 
 鉴权随 get_owned_novel 现有惯例：未登录 401，别书/不存在 404（不暴露资源存在性）。
 
 诚实边界（tier-1）：verify 只能证明"链内各环自洽、未发现断链或改环"，不能证明
 内容真实出自某时刻（tier-2 外部时间戳在批次六 c4）；攻击者整库重写可造自洽新链；
-**链尾截断不可检出**（删掉最后几环，剩余链依然自洽）。
+**链尾截断不可检出**（删掉最后几环，剩余链依然自洽）——但若盖章时已存下锚点（含总环数），
+回验端点的 ``anchor_matches_current_chain`` 会把它揭出来。
 
 诚实边界（tier-2 / c4）：盖章**只在用户点"时间戳盖章"时手动发生**（L 2027-01-01
 拍板），**绝无自动/定时盖章**；免费公共 TSA 可用性不保证，失败返回 422 且不写任何
 半截状态（本地存证链不受影响）；只把链锚点指纹（sha256）发给 TSA，正文不出服务器；
-回验只校验"存档 TSR 可解析且 messageImprint 与锚点指纹一致"——**完整 TSA 签名链
-与证书链校验未做**，gen_time 的可信度来自 TSA 背书。
+盖章前先验链，已断链/被改环的链拒绝盖章（422 点名断点 seq）；回验校验"存档 TSR 可解析
+且 messageImprint 与锚点指纹一致"，并把存档锚点与**当前链重算的锚点**比对
+（``anchor_matches_current_chain``）——**完整 TSA 签名链与证书链校验未做**，
+gen_time 的可信度来自 TSA 背书。
 """
 
 from datetime import datetime, timezone
@@ -31,9 +36,11 @@ from ..deps import get_owned_novel
 from ..evidence_service import verify_chain
 from ..evidence_stamp_service import (
     StampError,
+    anchor_hash_of_chain,
+    chain_hashes,
     list_stamps,
     seal_chain,
-    verify_stamp_token,
+    verify_stamp_against_chain,
 )
 from ..models import Chapter, EvidenceChain, EvidenceStamp, Novel
 
@@ -151,6 +158,29 @@ class EvidenceStampVerifyOut(BaseModel):
     ok: bool
     gen_time: str | None  # 仅在 ok=True 时给出（回验不过时那个时间不可采信）
     message: str
+    # 盖章时的锚点是否仍等于**当前链重算的锚点**（链在盖章后被截断/追加/改环 → False）
+    anchor_matches_current_chain: bool
+    # 当前链锚点（空链为 sha256("|0")），供前端与存档 anchor_hash 并排对照
+    current_anchor_hash: str
+
+
+class EvidenceAnchorOut(BaseModel):
+    """当前存证链的锚点指纹与环数（前端盖章前/后并排对照用；不落库、不联网）。"""
+
+    anchor_hash: str
+    total: int
+
+
+@router.get("/evidence/anchor", response_model=EvidenceAnchorOut)
+async def get_evidence_anchor(
+    novel: Novel = Depends(get_owned_novel), db: AsyncSession = Depends(get_db)
+):
+    """当前存证链的锚点指纹与环数（与盖章时落库的 anchor_hash 同公式，前端并排对照用）。
+
+    空链如实返回 sha256("|0") / total=0（锚点公式对空链也成立；盖章仍被 seal 拒绝）。
+    """
+    hashes = await chain_hashes(db, novel.id)
+    return EvidenceAnchorOut(anchor_hash=anchor_hash_of_chain(hashes), total=len(hashes))
 
 
 @router.post("/evidence/seal", response_model=EvidenceStampOut)
@@ -160,7 +190,9 @@ async def seal_evidence_chain(
     """手动把当前存证链的锚点指纹送 TSA 盖章（一次一枚，**无任何自动/定时触发**）。
 
     - 空链 → 422「尚无存证记录」；
-    - TSA 不可用/超时/拒绝/响应不可解析/指纹不符 → 422 中文说明，**不落任何行**；
+    - 存证链自身校验未过（断链/改环）→ 422 点名断点 seq，不为坏链出时间戳背书；
+    - TSA 不可用/超时/拒绝/响应不可解析/响应超过 1 MiB 上限/指纹不符 → 422 中文说明，
+      **不落任何行**；
     - 成功 → 落 1 行 evidence_stamps 并返回元数据（tsr_b64 不外泄）。
     """
     try:
@@ -202,11 +234,13 @@ async def verify_evidence_stamp(
     novel: Novel = Depends(get_owned_novel),
     db: AsyncSession = Depends(get_db),
 ):
-    """回验一条盖章记录：存档 TSR 可解析 + messageImprint 与落库锚点指纹一致。
+    """回验一条盖章记录：存档 TSR 可解析 + messageImprint 与落库锚点指纹一致，
+    并把存档锚点与**当前链重算的锚点**比对（``anchor_matches_current_chain``）。
 
     不存在 / 不属于本作品（含别书的 stamp id）一律 404（不暴露存在性）。
     **不校验 TSA 签名链/证书链**——gen_time 的可信度来自 TSA 背书（诚实边界见模块头注）。
-    令牌损坏只回 ok=false，不抛 500。
+    令牌损坏只回 ok=false，不抛 500；链变了只让 anchor_matches_current_chain=false
+    （TSR 本身有效与否是另一件事，两者分开报）。
     """
     stamp = (
         await db.execute(
@@ -215,4 +249,4 @@ async def verify_evidence_stamp(
     ).scalars().first()
     if stamp is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "时间戳盖章记录不存在")
-    return EvidenceStampVerifyOut(**verify_stamp_token(stamp))
+    return EvidenceStampVerifyOut(**await verify_stamp_against_chain(db, stamp))

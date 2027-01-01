@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
-import { CheckCircle2, Clock, Fingerprint, Loader2, ShieldCheck, Stamp, XCircle } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Clock, Fingerprint, Loader2, ShieldCheck, Stamp, XCircle } from "lucide-react";
 import { toast } from "sonner";
 import {
   api,
+  getEvidenceAnchor,
   listEvidenceStamps,
   sealEvidenceChain,
   verifyEvidenceStamp,
+  type EvidenceAnchor,
   type EvidenceStamp,
   type EvidenceStampVerify,
 } from "@/lib/api";
@@ -25,11 +27,14 @@ import { ScrollArea } from "@/components/ui/scroll-area";
  * c4（tier-2，RFC-3161 手动选择性盖章）：
  * - "时间戳盖章"按钮：**只在用户点击时**把当前链的锚点指纹（sha256）交给外部 TSA 背书，
  *   一次一枚；**绝无自动/定时盖章**（L 2027-01-01 拍板手动选择性盖章）；
+ *   **验链未通过（断链/改环）时禁用**（服务端也会再验一遍并 422 拒绝，不靠前端单点把关）；
  * - 盖章记录列表：时间 / 锚点缩略 / provider / 回验按钮与结果；
+ * - 回验除"存档 TSR 可解析且 messageImprint 与锚点一致"外，还会比对**当前链锚点**
+ *   （anchor_matches_current_chain）：盖章之后链被截断/追加/改环 → 黄色告警并并排显示
+ *   "当前链锚点 ↔ 盖章锚点"（TSR 本身仍有效，两件事分开显示）；
  * - 诚实边界：免费公共 TSA 可用性不保证（失败只提示错误，不影响本地存证链）；
- *   只上传锚点指纹，正文任何内容不出服务器；回验只校验"存档 TSR 可解析且
- *   messageImprint 与锚点一致"，**完整 TSA 签名链/证书链校验未做**，gen_time 的可信度
- *   来自 TSA 背书。
+ *   只上传锚点指纹，正文任何内容不出服务器；**完整 TSA 签名链/证书链校验未做**，
+ *   gen_time 的可信度来自 TSA 背书。
  */
 
 interface EvidenceLink {
@@ -74,11 +79,18 @@ export default function EvidencePanel({ novelId }: { novelId: number }) {
   const [sealing, setSealing] = useState(false);
   const [verifyingStampId, setVerifyingStampId] = useState<number | null>(null);
   const [stampResults, setStampResults] = useState<Record<number, EvidenceStampVerify>>({});
+  /** 最近一次验链结论（null=未验）：false 时禁用盖章按钮 */
+  const [chainOk, setChainOk] = useState<boolean | null>(null);
+  /** 当前链锚点（与盖章记录里的 anchor_hash 并排对照；空链为 sha256("|0")） */
+  const [currentAnchor, setCurrentAnchor] = useState<EvidenceAnchor | null>(null);
 
   const load = useCallback(() => {
     api
       .get<EvidenceLink[]>(`/api/novels/${novelId}/evidence-chain`)
-      .then(setLinks)
+      .then((ls) => {
+        setLinks(ls);
+        setChainOk(null); // 链可能已变（保存了新章节），上次验链结论作废
+      })
       .catch((e) => toast.error(e.message));
   }, [novelId]);
   useEffect(load, [load]);
@@ -90,12 +102,20 @@ export default function EvidencePanel({ novelId }: { novelId: number }) {
   }, [novelId]);
   useEffect(loadStamps, [loadStamps]);
 
+  const loadAnchor = useCallback(() => {
+    getEvidenceAnchor(novelId)
+      .then(setCurrentAnchor)
+      .catch(() => setCurrentAnchor(null)); // 锚点只用于对照展示，取不到不打断主流程
+  }, [novelId]);
+  useEffect(loadAnchor, [loadAnchor]);
+
   async function verify() {
     setVerifying(true);
     setResult(null);
     try {
       const r = await api.get<EvidenceVerify>(`/api/novels/${novelId}/evidence-chain/verify`);
       setResult(r);
+      setChainOk(r.ok);
       if (r.ok) {
         toast.success(`验链通过：${r.total} 环，链内各环自洽`);
       } else {
@@ -114,6 +134,8 @@ export default function EvidencePanel({ novelId }: { novelId: number }) {
     try {
       const s = await sealEvidenceChain(novelId);
       toast.success(`已盖章：锚点 ${shortHash(s.anchor_hash)} 已交 TSA 背书`);
+      // 盖章只新增一条 evidence_stamps 记录，**不改动存证链**（锚点/环数都不变），
+      // 所以只刷新盖章列表，链与既有回验结论都不用重取。
       loadStamps();
     } catch (e) {
       toast.error((e as Error).message);
@@ -127,8 +149,10 @@ export default function EvidencePanel({ novelId }: { novelId: number }) {
     try {
       const r = await verifyEvidenceStamp(novelId, id);
       setStampResults((prev) => ({ ...prev, [id]: r }));
-      if (r.ok) {
-        toast.success("回验通过：存档时间戳与锚点指纹一致");
+      if (r.ok && r.anchor_matches_current_chain === false) {
+        toast.warning("回验：存档时间戳有效，但当前存证链与该次盖章时的链不一致");
+      } else if (r.ok) {
+        toast.success("回验通过：存档时间戳与锚点指纹一致，且当前链锚点未变");
       } else {
         toast.error("回验未通过：见该条记录下方说明");
       }
@@ -140,6 +164,7 @@ export default function EvidencePanel({ novelId }: { novelId: number }) {
   }
 
   const noChain = links !== null && links.length === 0;
+  const chainBroken = chainOk === false;
 
   return (
     <div className="space-y-4">
@@ -217,7 +242,7 @@ export default function EvidencePanel({ novelId }: { novelId: number }) {
       {/* c4：外部可信时间戳（RFC-3161，手动选择性盖章） */}
       <div className="space-y-3 rounded-md border p-3">
         <div className="flex flex-wrap items-center gap-2">
-          <Button onClick={seal} disabled={sealing || noChain} size="sm" variant="outline">
+          <Button onClick={seal} disabled={sealing || noChain || chainBroken} size="sm" variant="outline">
             {sealing ? (
               <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
             ) : (
@@ -228,14 +253,28 @@ export default function EvidencePanel({ novelId }: { novelId: number }) {
           <span className="text-xs text-muted-foreground">
             {noChain
               ? "还没有存证记录，保存章节正文后可盖章。"
-              : "把当前存证链的锚点指纹（sha256）交给外部 TSA 背书；一次一枚，仅在你点击时发生。"}
+              : chainBroken
+                ? "验链未通过（断链或改环）：请先修复存证链再盖章——坏链不会被 TSA 背书。"
+                : "把当前存证链的锚点指纹（sha256）交给外部 TSA 背书；一次一枚，仅在你点击时发生。"}
           </span>
         </div>
+
+        {currentAnchor && !noChain && (
+          <div
+            className="flex items-center gap-1 font-mono text-xs text-muted-foreground"
+            title={`当前链锚点：${currentAnchor.anchor_hash}`}
+          >
+            <Fingerprint className="h-3.5 w-3.5 shrink-0" />
+            当前链锚点 {shortHash(currentAnchor.anchor_hash)}（{currentAnchor.total} 环）
+          </div>
+        )}
 
         <p className="text-xs text-muted-foreground">
           时间戳盖章是手动操作，不会自动或定时发生；只把链的锚点指纹发给 TSA，正文任何内容不出服务器。
           默认使用免费公共 TSA，可用性不保证——盖章失败只提示错误，不影响本地存证链。
-          回验只校验"存档 TSR 可解析且 messageImprint 与锚点指纹一致"，完整 TSA 签名链/证书链校验未做，
+          盖章前会先验链：断链或被改环的链会被拒绝盖章（服务端同样把关，不靠前端单点）。
+          回验校验"存档 TSR 可解析且 messageImprint 与锚点指纹一致"，并比对当前链锚点——
+          链在盖章后被截断/追加/改环时会黄色告警；完整 TSA 签名链/证书链校验未做，
           时间本身的可信度来自 TSA 背书。
         </p>
 
@@ -250,6 +289,8 @@ export default function EvidencePanel({ novelId }: { novelId: number }) {
             <div className="divide-y">
               {stamps.map((s) => {
                 const r = stampResults[s.id];
+                // TSR 自身有效但链已变（盖章后截断/追加/改环）→ 黄色告警，与"回验不过"分开显示
+                const chainChanged = !!r && r.ok && r.anchor_matches_current_chain === false;
                 return (
                   <div key={s.id} className="space-y-1.5 px-3 py-2 text-sm">
                     <div className="flex items-center gap-3">
@@ -294,18 +335,28 @@ export default function EvidencePanel({ novelId }: { novelId: number }) {
                         className={
                           "flex items-start gap-1.5 rounded-md border px-2 py-1.5 text-xs " +
                           (r.ok
-                            ? "border-green-500/40 bg-green-500/10 text-green-700 dark:text-green-400"
+                            ? chainChanged
+                              ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400"
+                              : "border-green-500/40 bg-green-500/10 text-green-700 dark:text-green-400"
                             : "border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-400")
                         }
                       >
-                        {r.ok ? (
+                        {r.ok && !chainChanged ? (
                           <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                        ) : r.ok ? (
+                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                         ) : (
                           <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                         )}
                         <span>
                           {r.message}
                           {r.ok && r.gen_time ? `（TSA 时间 ${fmtTime(r.gen_time)}）` : ""}
+                          {chainChanged ? (
+                            <span className="mt-0.5 block font-medium">
+                              当前存证链与该次盖章时的链不一致：链在盖章后被增删或改写，这次盖章只对盖章当时的链有效。
+                              当前链锚点 {shortHash(r.current_anchor_hash)} ↔ 盖章锚点 {shortHash(s.anchor_hash)}。
+                            </span>
+                          ) : null}
                         </span>
                       </div>
                     )}

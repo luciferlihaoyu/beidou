@@ -1492,11 +1492,26 @@ export interface EvidenceStamp {
   created_at: string;
 }
 
-/** 回验结果：ok=false 时 gen_time 为 null（回验不过的时间不可采信），message 是中文说明。 */
+/** 回验结果：ok=false 时 gen_time 为 null（回验不过的时间不可采信），message 是中文说明。
+ *  anchor_matches_current_chain=false 表示"盖章之后链被增删/改写"（TSR 本身仍有效，
+ *  与 ok 分开看）；current_anchor_hash 是当前链锚点，供与存档 anchor_hash 并排对照。 */
 export interface EvidenceStampVerify {
   ok: boolean;
   gen_time: string | null;
   message: string;
+  anchor_matches_current_chain: boolean;
+  current_anchor_hash: string;
+}
+
+/** 当前存证链的锚点指纹与环数（空链为 sha256("|0") / total=0）。 */
+export interface EvidenceAnchor {
+  anchor_hash: string;
+  total: number;
+}
+
+/** 当前存证链锚点（盖章前/后并排对照用；不落库、不联网）。 */
+export function getEvidenceAnchor(novelId: number): Promise<EvidenceAnchor> {
+  return api.get<EvidenceAnchor>(`/api/novels/${novelId}/evidence/anchor`);
 }
 
 /** 手动盖章：把当前存证链的锚点指纹送 TSA 背书（一次一枚；**绝无自动/定时盖章**）。
@@ -1510,8 +1525,8 @@ export function listEvidenceStamps(novelId: number): Promise<EvidenceStamp[]> {
   return api.get<EvidenceStamp[]>(`/api/novels/${novelId}/evidence/stamps`);
 }
 
-/** 回验一条盖章记录：存档 TSR 可解析且 messageImprint 与锚点指纹一致。
- *  完整 TSA 签名链/证书链校验未做（诚实边界见 EvidencePanel 文案）。 */
+/** 回验一条盖章记录：存档 TSR 可解析、messageImprint 与锚点指纹一致，且比对当前链锚点
+ *  （anchor_matches_current_chain）。完整 TSA 签名链/证书链校验未做（诚实边界见 EvidencePanel 文案）。 */
 export function verifyEvidenceStamp(novelId: number, stampId: number): Promise<EvidenceStampVerify> {
   return api.post<EvidenceStampVerify>(`/api/novels/${novelId}/evidence/stamps/${stampId}/verify`);
 }

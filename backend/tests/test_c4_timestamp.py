@@ -57,11 +57,13 @@ from app.tsa_client import (
     TsaError,
     build_ts_request,
     parse_ts_response,
+    request_timestamp,
 )
 
 _SEAL_URL = "/api/novels/{nid}/evidence/seal"
 _STAMPS_URL = "/api/novels/{nid}/evidence/stamps"
 _VERIFY_URL = "/api/novels/{nid}/evidence/stamps/{sid}/verify"
+_ANCHOR_URL = "/api/novels/{nid}/evidence/anchor"
 
 # ---------- mock TSA：本地 http.server，绝不打真网 ----------
 
@@ -106,9 +108,14 @@ def _extract_imprint_hex(req_der: bytes) -> str:
     return hashed.hex()
 
 
-def _build_tsr(imprint_hex: str, gen_time_str: str = "20270102030405Z", status: int = 0) -> bytes:
+def _build_tsr(
+    imprint_hex: str,
+    gen_time_str: str = "20270102030405Z",
+    status: int = 0,
+    oid_content: bytes = _OID_SHA256_CONTENT,
+) -> bytes:
     """手工构造合法 TimeStampResp（测试侧独立实现，供 mock 与 verify 用例使用）。"""
-    imprint = _test_tlv(0x30, bytes([0x06, len(_OID_SHA256_CONTENT)]) + _OID_SHA256_CONTENT + _test_tlv(0x04, bytes.fromhex(imprint_hex)))
+    imprint = _test_tlv(0x30, bytes([0x06, len(oid_content)]) + oid_content + _test_tlv(0x04, bytes.fromhex(imprint_hex)))
     tst_info = _test_tlv(
         0x30,
         _test_tlv(0x02, b"\x01")  # version
@@ -130,7 +137,9 @@ class _MockTsaHandler(BaseHTTPRequestHandler):
     - mode=garbage：200 + 非 DER 垃圾字节；
     - mode=sleep：睡 2.5s 再回（配合客户端 0.5s 超时 → 超时路径）；
     - mode=wrongimprint：合法 TSR 但指纹是固定错误值；
-    - mode=reject：合法结构但 PKIStatus=2（rejection）。
+    - mode=reject：合法结构但 PKIStatus=2（rejection）；
+    - mode=huge：200 + 超过客户端 1 MiB 上限的响应体（**故意不发 Content-Length**，
+      逼客户端走流式计数而不是只信声明头）。
     """
 
     def do_POST(self):  # noqa: N802  http.server 命名约定
@@ -150,6 +159,17 @@ class _MockTsaHandler(BaseHTTPRequestHandler):
             return
         if mode == "sleep":
             threading.Event().wait(2.5)
+        if mode == "huge":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/timestamp-reply")
+            self.end_headers()
+            chunk = b"x" * 65536
+            try:
+                for _ in range(17):  # 17 * 64 KiB = 1.0625 MiB > 1 MiB 上限
+                    self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # 客户端超限即断连，属预期
+            return
         imprint_hex = _extract_imprint_hex(body) if mode != "wrongimprint" else "ee" * 32
         status = 2 if mode == "reject" else 0
         tsr = _build_tsr(imprint_hex, status=status)
@@ -257,6 +277,21 @@ async def _stamp_count(SL, nid: int | None = None) -> int:
     return n
 
 
+async def _chain_rows(SL, nid: int) -> list[tuple]:
+    """整条链 (seq, chapter_id, content_sha256, prev_hash, hash) 快照——「失败不得改动链」断言用。"""
+    async with SL() as s:
+        rows = (
+            await s.execute(
+                text(
+                    "SELECT seq, chapter_id, content_sha256, prev_hash, hash FROM evidence_chain"
+                    " WHERE novel_id=:nid ORDER BY seq"
+                ),
+                {"nid": nid},
+            )
+        ).fetchall()
+    return [tuple(r) for r in rows]
+
+
 # ---------- A. 配置与纯函数层：格式写死并被测试钉住 ----------
 
 
@@ -347,6 +382,22 @@ def test_parse_ts_response_rejects_bad_status_and_garbage():
         parse_ts_response(b"\x30\x03\x30\x01\xa0")  # 有 status 无令牌
 
 
+def test_parse_ts_response_rejects_gen_time_without_utc_marker():
+    """genTime 不带 Z（UTC 标记）必须报错不猜——此前被静默当 UTC，与"其余明确报错不猜"自相矛盾。"""
+    tsr = _build_tsr("ab" * 32, "20270102030405")  # 无 Z：时区不明，不得假设 UTC
+    with pytest.raises(TsaError, match="Z"):
+        parse_ts_response(tsr)
+
+
+def test_parse_ts_response_rejects_non_sha256_oid_and_trailing_garbage():
+    """messageImprint.hashAlgorithm 必须是 sha256 的 OID；顶层 SEQUENCE 之后有尾随垃圾一律拒绝。"""
+    wrong_oid = _build_tsr("ab" * 32, oid_content=_OID_TSTINFO_CONTENT)  # 合法 OID 但不是我方摘要算法
+    with pytest.raises(TsaError, match="sha256"):
+        parse_ts_response(wrong_oid)
+    with pytest.raises(TsaError):
+        parse_ts_response(_build_tsr("ab" * 32) + b"\x00")
+
+
 # ---------- B. seal 端点 E2E ----------
 
 
@@ -365,6 +416,7 @@ async def test_seal_success_stamps_row_and_fields(world, mock_tsa, monkeypatch):
     body = resp.json()
     for field in ("id", "anchor_hash", "tsa_url", "provider", "gen_time", "created_at"):
         assert field in body, f"seal 响应缺字段 {field}"
+    assert "tsr_b64" not in body, "seal 响应只给元数据，不外泄令牌正文"
     assert body["provider"] == "rfc3161"
     assert body["tsa_url"].startswith("http://127.0.0.1:")
     await client.aclose()
@@ -423,11 +475,14 @@ async def test_seal_tsa_500_422_no_residue(world, mock_tsa, monkeypatch):
     SL, _, _, novel_a, _, chapter_id = world
     _use_tsa_url(monkeypatch, mock_tsa + "?mode=500")
     await _save_content(novel_a, chapter_id, "<p>500前</p>")
+    chain_before = await _chain_rows(SL, novel_a)
+    assert len(chain_before) == 1, "前提：已入链 1 环"
     resp, client = await _seal(novel_a)
     assert resp.status_code == 422
     assert "时间戳" in resp.json()["detail"], resp.text
     await client.aclose()
     assert await _stamp_count(SL) == 0, "失败路径不得写半截状态"
+    assert await _chain_rows(SL, novel_a) == chain_before, "盖章失败不得改动本地存证链"
 
 
 @pytest.mark.asyncio
@@ -565,6 +620,7 @@ async def test_verify_stamp_ok(world, mock_tsa, monkeypatch):
     assert body["ok"] is True
     assert body["gen_time"].startswith("2027-01-02T03:04:05"), body
     assert "TSA" in body["message"], "回验信息须说明可信度来自 TSA 背书"
+    assert body["anchor_matches_current_chain"] is True, "链未变时必须确认锚点仍与当前链一致"
     await client.aclose()
 
 
@@ -697,3 +753,111 @@ async def test_seal_unauthenticated_401(world):
     assert r_seal.status_code == 401
     assert r_list.status_code == 401
     await client.aclose()
+
+
+# ---------- F. 返工补强（评审 major×3）：回验比对当前链 / 盖章前验链 / TSA 响应体积上限 ----------
+
+
+@pytest.mark.asyncio
+async def test_verify_stamp_flags_current_chain_mismatch_after_tail_truncation(world, mock_tsa, monkeypatch):
+    """3 环链盖章 → 删掉后两环（tier-1 检不出的链尾截断）→ 回验 ok 仍为 True（TSR 自身有效），
+    但 anchor_matches_current_chain=False 且消息点明当前链不一致（锚点含环数，截断必变）。"""
+    SL, _, _, novel_a, _, chapter_id = world
+    _use_tsa_url(monkeypatch, mock_tsa)
+    for i in (1, 2, 3):
+        await _save_content(novel_a, chapter_id, f"<p>截断前第{i}版</p>")
+    resp, client = await _seal(novel_a)
+    assert resp.status_code == 200, resp.text
+    sid = resp.json()["id"]
+    await client.aclose()
+    assert len(await _chain_rows(SL, novel_a)) == 3, "前提：3 环链"
+
+    async with SL() as s:
+        await s.execute(text("DELETE FROM evidence_chain WHERE novel_id=:nid AND seq > 1"), {"nid": novel_a})
+        await s.commit()
+    assert len(await _chain_rows(SL, novel_a)) == 1
+
+    client = AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+    resp = await client.post(_VERIFY_URL.format(nid=novel_a, sid=sid))
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["ok"] is True, "TSR 本身仍可解析且 messageImprint 与落库锚点一致"
+    assert body["anchor_matches_current_chain"] is False, "链尾被截断后必须报「当前链与盖章时的链不一致」"
+    assert "不一致" in body["message"], body
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_seal_refuses_broken_chain_422_chain_untouched(world, mock_tsa, monkeypatch):
+    """已篡改/断链的链不得盖章：422 点名断点 seq，不落 stamp 行，evidence_chain 一字未改。"""
+    SL, _, _, novel_a, _, chapter_id = world
+    _use_tsa_url(monkeypatch, mock_tsa)
+    for i in (1, 2, 3):
+        await _save_content(novel_a, chapter_id, f"<p>断链前第{i}版</p>")
+    async with SL() as s:
+        await s.execute(text("UPDATE evidence_chain SET hash=:h WHERE novel_id=:nid AND seq=2"), {"h": "f" * 64, "nid": novel_a})
+        await s.commit()
+    tampered = await _chain_rows(SL, novel_a)
+    assert len(tampered) == 3
+
+    resp, client = await _seal(novel_a)
+    assert resp.status_code == 422, resp.text
+    assert "校验未通过" in resp.json()["detail"], resp.text
+    assert "seq=2" in resp.json()["detail"], resp.text
+    await client.aclose()
+    assert await _stamp_count(SL) == 0, "链校验未过不得落任何 stamp 行"
+    assert await _chain_rows(SL, novel_a) == tampered, "被拒的盖章不得改动存证链"
+
+
+@pytest.mark.asyncio
+async def test_seal_tsa_oversized_response_422_no_residue(world, mock_tsa, monkeypatch):
+    """TSA 回 >1 MiB 响应（且不发 Content-Length，逼流式计数）→ 422「超过上限」+ 无残留 + 链未动。"""
+    SL, _, _, novel_a, _, chapter_id = world
+    _use_tsa_url(monkeypatch, mock_tsa + "?mode=huge")
+    await _save_content(novel_a, chapter_id, "<p>超大响应前</p>")
+    chain_before = await _chain_rows(SL, novel_a)
+    resp, client = await _seal(novel_a)
+    assert resp.status_code == 422, resp.text
+    assert "超过上限" in resp.json()["detail"], resp.text
+    await client.aclose()
+    assert await _stamp_count(SL) == 0, "响应超限不得落任何 stamp 行"
+    assert await _chain_rows(SL, novel_a) == chain_before, "响应超限不得改动存证链"
+
+
+@pytest.mark.asyncio
+async def test_anchor_endpoint_returns_current_chain_anchor(world):
+    """GET /evidence/anchor：空链 → 锚点 sha256("|0")、total=0；入链后与手工重算的锚点一致。"""
+    import hashlib
+
+    SL, _, _, novel_a, _, chapter_id = world
+    client = AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+    resp = await client.get(_ANCHOR_URL.format(nid=novel_a))
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {
+        "anchor_hash": hashlib.sha256((ANCHOR_FIELD_SEP + "0").encode("utf-8")).hexdigest(),
+        "total": 0,
+    }
+    await client.aclose()
+
+    await _save_content(novel_a, chapter_id, "<p>锚点端点</p>")
+    async with SL() as s:
+        link_hashes = (
+            await s.execute(text("SELECT hash FROM evidence_chain WHERE novel_id=:nid ORDER BY seq"), {"nid": novel_a})
+        ).scalars().all()
+    manual = hashlib.sha256(
+        (ANCHOR_FIELD_SEP.join(link_hashes) + ANCHOR_FIELD_SEP + str(len(link_hashes))).encode("utf-8")
+    ).hexdigest()
+    client = AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+    resp = await client.get(_ANCHOR_URL.format(nid=novel_a))
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"anchor_hash": manual, "total": len(link_hashes)}
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_request_timestamp_caps_response_size(mock_tsa):
+    """tsa_client 自身就对响应体限流（流式计数）：mock 回 >1 MiB 且**无 Content-Length**
+    → TsaError「超过上限」。与 seal 端点用例互补——那条即使客户端不拦、入库前断言也能拦住，
+    这条钉的是客户端不把超大 body 全量收进内存这件事本身。"""
+    with pytest.raises(TsaError, match="超过上限"):
+        await request_timestamp("ab" * 32, mock_tsa + "?mode=huge")
