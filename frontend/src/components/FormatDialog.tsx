@@ -8,8 +8,12 @@
  * 4. [取消] 关闭，正文不动
  *
  * 规则口径与前端 lib/punctRules.ts 同源（服务端为 Python 移植），差异见
- * backend/app/formatter.py 模块注释；正文差异（行内格式随排版展开）由「一键排版前」
- * 快照兜底，可随时在历史版本里回滚。
+ * backend/app/formatter.py 模块注释。**排版只改文本节点**：标签、行内格式（加粗/斜体/
+ * <code>/<br>/图片）逐字节保留，结构规则只做「连续空段折叠」与「块间多余空行压缩」；
+ * 「一键排版前」快照仍作为整体撤销的安全网。
+ *
+ * total 语义（c3 返工后）：total === 0 ⇔ 服务端正文逐字节不变（不再出现「显示 0 处
+ * 但 API 会真改」的矛盾），所以下面用 total === 0 禁用「应用」按钮是准确的。
  */
 
 import { useCallback, useEffect, useState } from "react";
@@ -131,6 +135,7 @@ export default function FormatDialog({
           <DialogTitle className="text-sm">一键排版</DialogTitle>
           <DialogDescription className="text-xs">
             半角标点转全角 / 省略号破折号归一 / 段间空行规范 / 段首空白清理。
+            只改文字，加粗、斜体、代码块、换行与图片都原样保留。
             应用前会自动存一份「一键排版前」快照，可随时回滚。
           </DialogDescription>
         </DialogHeader>

@@ -9,15 +9,21 @@
 - routers/chapters.py 新增 ``POST /api/novels/{nid}/chapters/{cid}/format``：
   dry_run=true（默认）不落库返回 changes 汇总+一处前后对照示例；
   dry_run=false 先存「一键排版前」manual 快照（失败即中止）再落库，
-  同步字数与 FTS（存证链不挂钩——与 c2「其余写入路径不入链」口径一致）。
+  同步字数与 FTS（存证链不挂钩——与 c2「其余写入路径不入链」口径一致；未挂钩路径的
+  权威清单在 app/evidence_service.py 模块头注「未挂钩的内容写入路径」，其中列有
+  「c3 一键排版 apply」，别再指向别处）。
 
 诚实边界（测试反例即边界清单）：
 - 数字上下文不改：3.14 / 10:30 / 1,000（half→full 仅在「前一个非空字符
   为 CJK/全角标点」时发生，数字/拉丁前缀天然挡住）；
 - 英文语境不改：Hello, world / e.g. / 英文单词后的半角标点（保守：只看
   前一个非空字符，不看后文——「他说Hello,然后」里的逗号也不改）；
-- URL 区间整段保护（https://… / www. 起，直到中文标点或空白为止）；
-- 代码块不改：纯文本 ``` 围栏内逐字保留；HTML <pre>/<code> 块整块跳过；
+- URL 区间整段保护（https://… / www. 起，直到中文标点或空白为止）；URL 内紧跟中文的
+  半角标点同样受保护（见 test_url_keeps_halfwidth_punct_right_after_cjk——这条用例能杀死
+  「_URL_RE 恒不匹配」的变异，老用例杀不死：老用例里 URL 后的标点前一个字符都是拉丁
+  字母/数字，本来就不在中文语境里）；
+- 代码块不改：纯文本 ``` 围栏内逐字保留；HTML <pre>/<code> 内容逐字跳过（含 <pre> 里
+  的 < 字符，如 if (a<b)）；
 - 直双引号按对转换：仅「内含 CJK」或「配对前一个字符是 CJK/全角标点」
   的对才转（他说"hi"很好 → 转中文引号包英文；纯英文句子引号不动）；
 - 直单引号按对转换且要求中文语境邻接 → don't / rock 'n' roll 这类撇号
@@ -25,15 +31,20 @@
 - ！？ 叠用是网文强调手法，≤3 个保留，≥4 个收敛为本轮前两个字符
   （后端修正了前端 punctRules 里「任意 4+ 混叠一律换成 ！?」的边角——
   收敛结果保留原字符顺序，如 ？？？？→？？、？！！！→？！）；
-- HTML 未变化的块逐字节保留（行内加粗/图片不动）；发生变化的块按前端
-  既有客户端排版同口径重建为纯文本（行内格式随排版展开，可经
-  「一键排版前」快照整体撤销）；
+- HTML 标签（含嵌套块 <ul><li><p>…</p></li></ul>、<blockquote><p>…</p></blockquote>、
+  <br>、行内加粗/斜体/图片/<code>）一律逐字节保留：c3 返工后实现是**文本节点级替换**，
+  只改文本节点内容，绝不重建外壳、绝不展开行内格式（旧实现按块重建为纯文本，会把
+  嵌套块 HTML 改坏并落库，已废弃）；
 - 幂等是硬要求：format(format(x)) == format(x)，且第二遍 changes 总数
-  必须为 0（不动点）。
+  必须为 0（不动点）；
+- changes 与正文一致：total==0 ⇔ formatted 与输入逐字节相同（不许「changes 全 0
+  但正文会变」，否则前端会禁用应用而 API 却真改）。
 
 范式沿用 tests/test_b9_publish_plan.py：内存 SQLite + dependency_overrides
 注入 _AnonUser 替身，走真实路由栈，不经 JWT。
 """
+
+import re
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -288,12 +299,17 @@ def test_text_trim_edges():
 # ---------- HTML 结构保护：未变化块逐字节保留 / 图片段不删 ----------
 
 
-def test_html_unchanged_blocks_kept_verbatim_and_changed_blocks_rebuilt_plain():
+def test_html_unchanged_blocks_kept_verbatim_and_changed_blocks_keep_tags():
+    """（原函数名 ..._changed_blocks_rebuilt_plain，随 c3 返工改名：实现已改为文本节点级，
+    变化的段不再「重建为纯文本」。断言逐字未变、只补强，见下一行新增的行内格式断言。）"""
     text = "<p><strong>加粗</strong>不动</p><p>改动,处</p>"
     r = format_text(text)
     assert r["formatted"] == "<p><strong>加粗</strong>不动</p><p>改动，处</p>", (
-        "未变化的块保留行内格式；变化的块按前端客户端排版同口径重建为纯文本"
+        "未变化的块逐字节保留；变化的块也只换文本节点内容，标签不动"
     )
+    # 补强：连「发生了变化」的块里，行内标签也必须留着（旧实现会把 <strong> 展开掉）
+    r2 = format_text("<p><strong>改动,处</strong></p>")
+    assert r2["formatted"] == "<p><strong>改动，处</strong></p>", f"变化块的行内格式被展开：{r2['formatted']!r}"
 
 
 def test_html_image_blocks_never_dropped():
@@ -350,6 +366,199 @@ def test_long_text_boundary_and_scale():
     assert _m(r, "blank_lines") == 19999
     r2 = format_text(r["formatted"])
     assert _total(r2) == 0, "超长文本同样必须是不动点"
+
+
+# ---------- 返工（文本节点级）：HTML 结构必须逐字节不动 ----------
+
+_VOID_TAGS = {"br", "img", "hr", "input", "meta", "link", "col", "area", "base", "wbr", "source", "track"}
+_ANY_TAG_RE = re.compile(r"<(/?)([A-Za-z][A-Za-z0-9]*)([^>]*)>")
+
+
+def _assert_tags_balanced(html: str) -> None:
+    """断言标签开合平衡（嵌套顺序也要对）——结构损坏的第一道证据。"""
+    stack: list[str] = []
+    for m in _ANY_TAG_RE.finditer(html):
+        closing, name, rest = m.group(1), m.group(2).lower(), m.group(3)
+        if name in _VOID_TAGS or rest.rstrip().endswith("/"):
+            continue
+        if closing:
+            assert stack and stack[-1] == name, f"标签不平衡：{html!r} 里 </{name}> 对不上 {stack[-1:]!r}"
+            stack.pop()
+        else:
+            stack.append(name)
+    assert stack == [], f"标签未闭合：{html!r} 剩余 {stack!r}"
+
+
+@pytest.mark.parametrize(
+    "dirty,expected",
+    [
+        ("<blockquote><p>你好,世界</p></blockquote>", "<blockquote><p>你好，世界</p></blockquote>"),
+        ("<ul><li><p>你好,世界</p></li></ul>", "<ul><li><p>你好，世界</p></li></ul>"),
+        (
+            "<blockquote><p>他说,你好</p><ul><li><p>条目一,完</p></li></ul></blockquote>",
+            "<blockquote><p>他说，你好</p><ul><li><p>条目一，完</p></li></ul></blockquote>",
+        ),
+    ],
+)
+def test_nested_block_structure_preserved(dirty: str, expected: str):
+    """嵌套块（blockquote/listItem 内嵌 paragraph）不得被拆坏：Tiptap 序列化本就是这个形状。"""
+    r = format_text(dirty)
+    assert r["formatted"] == expected, f"嵌套块结构被破坏：{dirty!r} → {r['formatted']!r}"
+    _assert_tags_balanced(r["formatted"])
+    r2 = format_text(r["formatted"])
+    assert r2["formatted"] == r["formatted"], "再跑一次必须不变"
+    assert _total(r2) == 0, "再跑一次 changes 必须全 0"
+
+
+def test_loose_text_around_blocks_is_not_duplicated():
+    """块前/块间散落的文本节点不得被复制进块内（旧实现按块重建会把外壳前的文本重复一遍）。"""
+    r = format_text("前言<p>你好,世界</p>")
+    assert r["formatted"] == "前言<p>你好，世界</p>", f"散落文本被复制：{r['formatted']!r}"
+    r2 = format_text("<p>a</p>text<p>你好,世界</p>")
+    assert r2["formatted"] == "<p>a</p>text<p>你好，世界</p>", f"块间文本被复制：{r2['formatted']!r}"
+    for r_ in (r, r2):
+        again = format_text(r_["formatted"])
+        assert again["formatted"] == r_["formatted"] and _total(again) == 0
+
+
+def test_inline_code_content_untouched_and_text_after_it_kept_in_place():
+    """行内 <code> 整段跳过；它之后的文本必须在原地规范化，绝不追加到段尾、绝不越改越长。
+
+    ⚠ 用例里的 code 内容必须「以中文开头且紧跟半角标点」——否则 code 保护被整条拆掉
+    也测不出来（``a,b`` 以拉丁字母开头，逗号本就不在中文语境里，属误绿）。这条断言
+    是「_PROTECTED_TAGS 少了 code」这一变异的杀手。
+    """
+    dirty = "<p>用 <code>a,b</code> 好,继续</p>"
+    r = format_text(dirty)
+    assert r["formatted"] == "<p>用 <code>a,b</code> 好，继续</p>", f"行内 code 处理错：{r['formatted']!r}"
+    assert "<code>a,b</code>" in r["formatted"], "code 内容必须逐字保留"
+    r2 = format_text(r["formatted"])
+    assert r2["formatted"] == r["formatted"], "第二次排版不得再增长"
+    assert _total(r2) == 0
+
+    # 中文语境的 code 内容同样逐字保留（这才是 code 保护的实证；a,b 那种测不出来）
+    dirty_cn = "<p>用 <code>好,坏:代码?</code> 继续,完</p>"
+    r3 = format_text(dirty_cn)
+    assert r3["formatted"] == "<p>用 <code>好,坏:代码?</code> 继续，完</p>", (
+        f"中文 code 内容被排版改了：{r3['formatted']!r}"
+    )
+    assert _total(format_text(r3["formatted"])) == 0
+
+
+def test_pre_block_with_angle_brackets_is_verbatim():
+    """<pre> 里出现裸 < （如 a<b）时整块仍须原样：结构解析不能把 <b) 当成标签。"""
+    dirty = "<p>看代码,注意</p><pre>if (a<b) { x:y } 好的,继续</pre><p>结束</p>"
+    r = format_text(dirty)
+    assert "<pre>if (a<b) { x:y } 好的,继续</pre>" in r["formatted"], f"pre 块被改：{r['formatted']!r}"
+    assert r["formatted"].startswith("<p>看代码，注意</p>"), "pre 之前的正文仍要排版"
+    r2 = format_text(r["formatted"])
+    assert r2["formatted"] == r["formatted"] and _total(r2) == 0
+
+    # pre 内容是「中文 + 半角标点」时也必须逐字不动——上面那条带 a<b 的用例测不出
+    # 「_PROTECTED_TAGS 少了 pre」（裸 < 恰好把后续内容吞成一个伪标签，输出反而一样）。
+    dirty_cn = "<p>说明,如下</p><pre>好,坏:代码</pre><p>结束,完</p>"
+    r3 = format_text(dirty_cn)
+    assert "<pre>好,坏:代码</pre>" in r3["formatted"], f"pre 里的中文标点被改了：{r3['formatted']!r}"
+    assert r3["formatted"].endswith("<p>结束，完</p>"), "pre 之后的正文仍要排版"
+    assert _total(format_text(r3["formatted"])) == 0
+
+
+def test_br_is_preserved_not_merged():
+    """<br> 保留（不删不并），只规范化两侧文本；纯文本形态的 <br> 同样不得越改越长。"""
+    r = format_text("<p>好,<br>坏</p>")
+    assert r["formatted"] == "<p>好，<br>坏</p>", f"<br> 被删/并：{r['formatted']!r}"
+    assert r["formatted"].count("<br") == 1
+    r2 = format_text("好,<br>坏")
+    assert r2["formatted"] == "好，<br>坏", f"纯文本形态 <br> 被复制：{r2['formatted']!r}"
+    r3 = format_text("好,<br/>坏")
+    assert r3["formatted"] == "好，<br/>坏", "<br/> 自闭合写法同样逐字保留"
+    for r_ in (r, r2, r3):
+        again = format_text(r_["formatted"])
+        assert again["formatted"] == r_["formatted"], "再跑一次必须不变"
+        assert _total(again) == 0
+
+
+def test_inline_formatting_inside_changed_block_is_preserved():
+    """变化的段不再被「重建为纯文本」：行内加粗/斜体必须原样留在新正文里。"""
+    r = format_text("<p><strong>改动,处</strong>与<em>斜体,处</em></p>")
+    assert r["formatted"] == "<p><strong>改动，处</strong>与<em>斜体，处</em></p>", (
+        f"行内格式被展开：{r['formatted']!r}"
+    )
+    _assert_tags_balanced(r["formatted"])
+
+
+def test_plain_fence_multiline_kept_verbatim_and_idempotent():
+    """纯文本 ``` 围栏整块原样（含内部换行）：旧实现把围栏行当段落、用 \\n\\n 拼，每轮翻倍。"""
+    fenced = "```\nline1\nline2\nline3\n```"
+    r = format_text(fenced)
+    assert r["formatted"] == fenced, f"围栏被拆散：{r['formatted']!r}"
+    assert _total(r) == 0, "无改动时 changes 必须全 0（total==0 不得与 changed 矛盾）"
+
+    # 围栏内含空行也逐字保留
+    fenced_blank = "```\na\n\nb\n```"
+    r2 = format_text(fenced_blank)
+    assert r2["formatted"] == fenced_blank, f"围栏内空行被改写：{r2['formatted']!r}"
+
+    # 围栏外的正文照常排版，围栏块不被并进段落的 \n\n 拼接
+    mixed = "说明\n```\nline1,line2\nline3\n```\n结束,好"
+    r3 = format_text(mixed)
+    assert r3["formatted"] == "说明\n```\nline1,line2\nline3\n```\n结束，好", f"围栏邻接结构错：{r3['formatted']!r}"
+    r4 = format_text(r3["formatted"])
+    assert r4["formatted"] == r3["formatted"], "再跑一次必须不变"
+    assert _total(r4) == 0
+
+
+def test_url_keeps_halfwidth_punct_right_after_cjk():
+    """URL 内紧跟中文的半角标点必须受保护——这条用例能杀死「_URL_RE 恒不匹配」的变异。
+
+    旧用例（见 test_punct_keeps_urls）里的 URL 标点前一个字符都是拉丁字母/数字，本就不在
+    中文语境里，所以 URL 保护被整条拆掉也照样绿（误绿）。这里让逗号紧跟在中文后面。
+    """
+    for s in ("见https://a.com/中文,尾 好了", "去www.a.com/中文,尾 吧"):
+        r = format_text(s)
+        assert r["formatted"] == s, f"URL 内的半角标点被改了：{s!r} → {r['formatted']!r}"
+        assert _m(r, "punctuation") == 0
+    # 对照：URL 之外的同款标点仍要转（证明上面不是「整篇不转」的假保护）
+    r2 = format_text("见 https://a.com 中文,尾")
+    assert r2["formatted"] == "见 https://a.com 中文，尾", f"URL 外的标点应照常转换：{r2['formatted']!r}"
+
+
+#: 覆盖各类输入的不变式语料（HTML/纯文本/围栏/空段/行内标签混排）
+_INVARIANT_SAMPLES = [
+    "",
+    "   ",
+    "你好,世界.好!",
+    "a\nb\n\n\n\nc  \n  d",
+    "```\nline1\nline2\n```",
+    "说明\n```\na,b\n```\n结束,好",
+    "<p>  你好 , 世界  </p><p></p><p></p><p>等一下...</p>",
+    "<blockquote><p>你好,世界</p></blockquote>",
+    "<ul><li><p>条目,一</p></li><li><p>条目,二</p></li></ul>",
+    "前言<p>你好,世界</p>",
+    "<p>用 <code>a,b</code> 好,继续</p>",
+    "<p>好,<br>坏</p>",
+    "好,<br>坏",
+    "<p><strong>加粗</strong>不动</p><p>改动,处</p>",
+    '<p>访问 https://a.com/q=1,2 与 3.14 和 10:30</p><pre>x:y,好</pre><p>He said "hi"</p>',
+    "<p>a</p>\n\n\n\n<p>b</p>",
+    "<p>a</p>\n<p>b</p>",
+    "<p></p>",
+    "见https://a.com/中文,尾 好了",
+]
+
+
+@pytest.mark.parametrize("sample", _INVARIANT_SAMPLES)
+def test_changes_consistent_with_output(sample: str):
+    """契约：total==0 ⇔ 正文逐字节不变；且必须幂等（再跑一次零改动）。"""
+    r = format_text(sample)
+    total = _total(r)
+    if r["formatted"] == sample:
+        assert total == 0, f"正文没变却报了 {total} 处改动：{sample!r} → {r['changes']}"
+    else:
+        assert total > 0, f"正文变了却报 0 处（前端会禁用应用、API 却真改）：{sample!r} → {r['formatted']!r}"
+    r2 = format_text(r["formatted"])
+    assert r2["formatted"] == r["formatted"], f"不幂等：{sample!r} → {r['formatted']!r} → {r2['formatted']!r}"
+    assert _total(r2) == 0, f"第二遍必须零改动：{sample!r}"
 
 
 # ---------- API：dry_run 预览不落库 ----------

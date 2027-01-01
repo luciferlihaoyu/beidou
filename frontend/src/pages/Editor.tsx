@@ -439,11 +439,15 @@ export default function Editor() {
 
   // flushSave / onEditorUpdate 必须声明在下面「初始加载 effect」之前，好让该 effect 的 deps 合法引用 flushSave
   // （否则触发 TS2448 使用前声明）。两者皆为无副作用的 useCallback，上移不改变行为，也不破坏 hook 调用顺序一致性。
-  const flushSave = useCallback(async () => {
+  // 返回是否「已落盘」（无待存内容时也算成功）。调用方需要区分成败时必须读这个返回值：
+  // 失败时本函数只 toast、不抛错，`await flushSave()` 之后照常往下走就等于「拿旧正文干活」
+  // （c3 返工修的 M4：保存失败还开排版预览 → 预览读的是旧内容，用户点应用会把未保存的最新
+  // 正文 discardPendingEdits 掉 = 静默丢稿）。
+  const flushSave = useCallback(async (): Promise<boolean> => {
     // 只认 pendingSave 里绑定的 chapterId —— 不再读 activeIdRef。
     // 切章时 activeIdRef 已指向新章，读它就会把旧章正文发去新章 id（串章事故病根）。
     const pending = pendingSave.current;
-    if (pending === null) return;
+    if (pending === null) return true;
     const { chapterId, html } = pending;
     pendingSave.current = null;
     setSaveState("saving");
@@ -457,6 +461,7 @@ export default function Editor() {
       // 误导用户以为已安全、关页即丢稿。⚠ 守卫只作用于指示灯；PUT 目标始终用 pending 里的
       // chapterId（P0-2 病根修复，绝不动摇）。
       if (activeIdRef.current === chapterId) setSaveState("saved");
+      return true;
     } catch {
       // 失败重试（残余1）：本次待存内容已被消费（pendingSave 置 null）。若期间没有产生更新的
       // 待存内容（pendingSave 仍为 null），把它写回，让下一次 flushSave（下次击键或切章）重试
@@ -466,6 +471,7 @@ export default function Editor() {
       }
       if (activeIdRef.current === chapterId) setSaveState("dirty");
       toast.error("自动保存失败，请检查网络");
+      return false;
     }
   }, [novelId]);
 
@@ -1173,13 +1179,23 @@ export default function Editor() {
    * 一键排版（批次六 c3）：先 flushSave 把编辑器最新正文落盘，再打开预览层。
    * 预览层自己调 POST /chapters/{id}/format?dry_run=true —— 后端读的是服务端正文，
    * 不先落盘就会拿 1.2s 防抖窗口里的旧内容做预览。
+   *
+   * ⚠ 保存失败**绝不能开预览**（c3 返工 M4）：flushSave 的 catch 只 toast 不抛错，
+   * 照常开层就会用服务端旧正文做预览；用户点「应用」后 handleFormatApplied 会
+   * discardPendingEdits()（清掉未保存的最新正文）→ 静默丢稿。所以这里读 flushSave
+   * 的返回值，失败就中文提示并中止（待存内容已由 flushSave 写回 pendingSave，下次击键/
+   * 切章会重试，不丢）。
    */
   async function openFormatPreview() {
     if (activeId === null) {
       toast.error("请先选择章节");
       return;
     }
-    await flushSave();
+    const saved = await flushSave();
+    if (!saved) {
+      toast.error("正文保存失败，已取消打开排版预览。请检查网络后重试（你的修改还在编辑器里）");
+      return;
+    }
     setFormatOpen(true);
   }
 
@@ -1187,13 +1203,20 @@ export default function Editor() {
    * 敏感词检测（批次六 c7）：先 flushSave 把编辑器最新正文落盘，再打开面板。
    * 面板调 POST /chapters/{id}/censor-check——后端读的是服务端正文，
    * 不先落盘就会拿 1.2s 防抖窗口里的旧内容做检测（与一键排版同款处理）。
+   *
+   * ⚠ 同 c3 的 M4 口径：flushSave 只 toast 不抛错，保存失败时必须**中止开面板**
+   * （否则检测的是服务端旧正文，命中位置与当前编辑器正文对不上，用户照位置去改会改错行）。
    */
   async function openCensorCheck() {
     if (activeId === null) {
       toast.error("请先选择章节");
       return;
     }
-    await flushSave();
+    const saved = await flushSave();
+    if (!saved) {
+      toast.error("正文保存失败，已取消打开敏感词检测。请检查网络后重试（你的修改还在编辑器里）");
+      return;
+    }
     setCensorOpen(true);
   }
 
