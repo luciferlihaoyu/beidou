@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from "react";
 import { useNavigate, useParams } from "react-router";
 import {
+  AlignJustify,
   AlignVerticalJustifyCenter,
   ArrowDown,
   ArrowUp,
@@ -58,6 +59,7 @@ import FullTextSearch from "@/components/FullTextSearch";
 import EditorThemeSettings from "@/components/EditorThemeSettings";
 import ExportDialog from "@/components/ExportDialog";
 import PolishDialog from "@/components/PolishDialog";
+import FormatDialog from "@/components/FormatDialog";
 import QualityRadar from "@/components/QualityRadar";
 import RecycleBinView, { type RestoredPayload } from "@/components/RecycleBin";
 import {
@@ -379,6 +381,8 @@ export default function Editor() {
   const [termsOpen, setTermsOpen] = useState(false);
   // 钩子库面板（批次六 c5）：开场钩/断章钩/结尾留扣素材，插入光标处
   const [hooksOpen, setHooksOpen] = useState(false);
+  // 一键排版预览层（批次六 c3）：先 dry_run 预览，确认后再应用落库
+  const [formatOpen, setFormatOpen] = useState(false);
   const [reformatting, setReformatting] = useState(false);
   const [todayWords, setTodayWords] = useState(0);
   const [sessionChars, setSessionChars] = useState(0);
@@ -1159,6 +1163,43 @@ export default function Editor() {
   /** 一键排版：标点全角化 / 引号配对 / 省略号破折号归一 / 重复标点收敛 / 空行压缩 / 行首空格清理 */
   async function runReformat() {
     await applyChapterTransform(normalizeParagraph, "一键排版", true);
+  }
+
+  /**
+   * 一键排版（批次六 c3）：先 flushSave 把编辑器最新正文落盘，再打开预览层。
+   * 预览层自己调 POST /chapters/{id}/format?dry_run=true —— 后端读的是服务端正文，
+   * 不先落盘就会拿 1.2s 防抖窗口里的旧内容做预览。
+   */
+  async function openFormatPreview() {
+    if (activeId === null) {
+      toast.error("请先选择章节");
+      return;
+    }
+    await flushSave();
+    setFormatOpen(true);
+  }
+
+  /**
+   * 一键排版应用成功后的编辑器同步（批次六 c3）：服务端已落库新正文并落了「一键排版前」
+   * manual 快照，这里照 runReplace 的既有做法把返回的新正文刷进编辑器：
+   *   ① discardPendingEdits —— 清防抖定时器 + 置空 pendingSave，防排版前的旧正文被定时器回写；
+   *   ② 正文/字数/中英拆分/prevWords/saveState 全部按后端返回值重置（saveState 置 saved：
+   *      此刻服务端正文即权威，编辑器侧没有待存内容）；
+   *   ③ 递增 reloadTick —— TiptapEditor 只在挂载时读 content（prop 变更不同步），
+   *      只能靠 key=`${activeId}:${reloadTick}` 整体重挂载才能显示新正文；
+   *   ④ 刷新侧边章节列表的字数。
+   */
+  async function handleFormatApplied(chapterId: number, content: string) {
+    if (chapterId !== activeIdRef.current) return; // 应用期间切章：丢弃过期结果
+    discardPendingEdits();
+    const split = splitWords(content);
+    setActiveContent(content);
+    setLiveWords(split.total);
+    setLiveSplit(split);
+    prevWords.current = split.total;
+    setSaveState("saved");
+    setReloadTick((t) => t + 1);
+    await loadChapters();
   }
 
   /**
@@ -2549,6 +2590,17 @@ export default function Editor() {
                   >
                     <Wand2 className="h-3.5 w-3.5" />
                   </Button>
+                  {/* 一键排版（批次六 c3）：先 dry_run 预览各规则计数与前后对照，确认后再应用落库 */}
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="h-7 w-7 sm:h-5 sm:w-5"
+                    title="一键排版（先预览，确认后应用）"
+                    disabled={activeId === null}
+                    onClick={() => void openFormatPreview()}
+                  >
+                    <AlignJustify className="h-3.5 w-3.5" />
+                  </Button>
                   {/* 排版与标点：一键排版（自动快照）+ 输入时自动转标点 */}
                   <DropdownMenu>
                     <DropdownMenuTrigger asChild>
@@ -2887,6 +2939,15 @@ export default function Editor() {
           novelId={novelId}
           chapterId={activeId}
           editorRef={editorRef}
+        />
+
+        {/* 一键排版预览层（批次六 c3）：dry_run 预览 → 应用落库（服务端先落「一键排版前」快照） */}
+        <FormatDialog
+          open={formatOpen}
+          onOpenChange={setFormatOpen}
+          novelId={novelId}
+          chapterId={activeId}
+          onApplied={(id, content) => void handleFormatApplied(id, content)}
         />
 
         {/* 废纸篓（P4-2） */}

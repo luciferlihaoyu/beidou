@@ -446,6 +446,72 @@ async def split_chapter(
     return {"original": _out(chapter, num_old), "created": _out(new_chapter, num_new)}
 
 
+    # ---------- 批次六 c3 一键排版 ----------
+
+
+@router.post("/{chapter_id}/format")
+async def format_chapter(
+    chapter_id: int,
+    dry_run: bool = Query(default=True),
+    novel: Novel = Depends(get_owned_novel),
+    db: AsyncSession = Depends(get_db),
+):
+    """一键排版：纯函数规则集（标点全角化/空行规范/trim），dry_run 预览、apply 落库。
+
+    - dry_run=true（默认）：不落库，返回 changes 规则计数汇总 + total + 一处前后对照示例；
+    - dry_run=false：先存「一键排版前」manual 快照（快照失败即中止、不改正文），再落库
+      新内容并同步字数与 FTS 索引（与拆章同款；存证链不挂钩——沿用 c2「其余内容写入
+      路径本轮不入链」的口径，见 tests/test_c2_evidence_chain.py 头注）。
+
+    幂等：对已规范内容 apply 返回 changed=false，不产生快照（不灌快照库）。
+    排版规则与保守边界见 app/formatter.py 模块注释与 tests/test_c3_formatter.py 反例。
+    """
+    chapter = await _get_chapter(novel, chapter_id, db)
+    from ..formatter import format_text_detail
+
+    detail = format_text_detail(chapter.content or "")
+    if dry_run:
+        example = None
+        for before, after in detail["pairs"]:
+            if before != after:
+                from ..utils import strip_html
+
+                example = {"before": strip_html(before)[:160], "after": strip_html(after)[:160]}
+                break
+        return {
+            "changes": detail["changes"],
+            "total": sum(c["count"] for c in detail["changes"]),
+            "example": example,
+        }
+    if detail["formatted"] == (chapter.content or ""):
+        return {
+            "content": chapter.content or "",
+            "word_count": chapter.word_count,
+            "changed": False,
+        }
+    # 排版是显式用户动作：先落「一键排版前」快照（manual 不受 auto 节流影响），
+    # 与前端既有客户端排版的安全网一致；快照失败则中止，绝不出现无快照的改稿。
+    from ..snapshot_service import create_snapshot
+
+    await create_snapshot(db, chapter, "manual", "一键排版前")
+    chapter.content = detail["formatted"]
+    chapter.word_count = count_words(detail["formatted"])
+    await db.commit()
+    await db.refresh(chapter)
+    # 同步 FTS 索引（失败不影响排版落库，与拆章同款容错）
+    try:
+        from ..search_fts import sync_chapter
+
+        await sync_chapter(db, chapter.id)
+    except Exception:  # noqa: BLE001
+        pass
+    return {
+        "content": chapter.content,
+        "word_count": chapter.word_count,
+        "changed": True,
+    }
+
+
 # ---------- B3 章节批量操作 ----------
 
 
