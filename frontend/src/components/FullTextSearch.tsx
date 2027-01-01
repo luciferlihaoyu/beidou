@@ -1,11 +1,11 @@
-/** 全书全文搜索（Ctrl+Shift+F）：FTS5 后端 + 高亮 snippet。
+/** 全书全文搜索（Ctrl+Alt+F）：FTS5 后端 + 高亮 snippet。
  *
  * - 调 GET /api/novels/{id}/search/fts?q=...&limit=30
  * - 返回每章 snippet：后端已转义正文，只保留 <mark> 高亮标记
  * - 渲染走 renderSnippet：按标记切段成 React 节点，绝不注入 HTML
  * - 点结果跳转到该章节（用 CmdPalette 同样的 setActiveId 回调）
  *
- * 触发：父级 useGlobalShortcuts 监听 ctrl+shift+f，调 onOpen
+ * 触发：父级 useGlobalShortcuts 监听 ctrl+alt+f，调 onOpen
  */
 
 import { useEffect, useRef, useState } from "react";

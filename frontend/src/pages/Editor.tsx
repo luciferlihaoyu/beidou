@@ -68,6 +68,7 @@ import {
   paperMetrics,
 } from "@/lib/editorTheme";
 import { normalizeParagraph } from "@/lib/punctRules";
+import { focusShortcutAction, loadFocusMode, saveFocusMode } from "@/lib/focusMode";
 import SnapshotPanel from "@/components/SnapshotPanel";
 import TermsPanel from "@/components/TermsPanel";
 import TiptapEditor, { type EditorHandle, type OutlineItem } from "@/components/TiptapEditor";
@@ -304,7 +305,7 @@ export default function Editor() {
   const [activeContent, setActiveContent] = useState<string | null>(null);
   const [saveState, setSaveState] = useState<SaveState>("saved");
   const [aiOpen, setAiOpen] = useState(true);
-  const [focus, setFocus] = useState(false);
+  const [focus, setFocus] = useState(() => loadFocusMode());
   const [mobileNav, setMobileNav] = useState(false);  // 移动端目录抽屉
   const [punctOpen, setPunctOpen] = useState(false);  // 标点符号快捷栏
   const [collapsedVols, setCollapsedVols] = useState<Set<number>>(new Set());
@@ -570,6 +571,11 @@ export default function Editor() {
     return () => window.removeEventListener("keydown", onKey);
   }, [focus]);
 
+  // 专注模式状态持久（刷新不忘；口径同 beidou_typewriter 的 "1"/"0"）
+  useEffect(() => {
+    saveFocusMode(focus);
+  }, [focus]);
+
   // 快捷键：速查面板状态（? 打开 / Esc 关闭）
   const [cheatsheetOpen, setCheatsheetOpen] = useState(false);
 
@@ -592,7 +598,7 @@ export default function Editor() {
   // 写作仪表盘（连击 + 徽章）
   const [goalsOpen, setGoalsOpen] = useState(false);
 
-  // 全书搜索（FTS5 / Ctrl+Shift+F）
+  // 全书搜索（FTS5 / Ctrl+Alt+F）
   const [ftsOpen, setFtsOpen] = useState(false);
 
   // 写作区主题（横线 + 背景图）
@@ -763,6 +769,20 @@ export default function Editor() {
       "ctrl+shift+t": () => toggleTypewriter(),
       "ctrl+shift+f": (e) => {
         e.preventDefault();
+        // 专注模式接管 Ctrl+Shift+F：已专注 → 退出；全文搜索开着 → 先关弹窗；否则进入（进入前强制保存，与按钮一致）
+        const action = focusShortcutAction({ focus, fullTextOpen: ftsOpen });
+        if (action === "exit-focus") {
+          setFocus(false);
+        } else if (action === "close-fulltext") {
+          setFtsOpen(false);
+        } else {
+          void flushSave();
+          setFocus(true);
+        }
+      },
+      "ctrl+alt+f": (e) => {
+        e.preventDefault();
+        // 全文搜索原挂在 Ctrl+Shift+F，专注模式接管后挪到此处
         setFtsOpen(true);
       },
       f11: (e) => {
@@ -770,14 +790,14 @@ export default function Editor() {
         setFocus((v) => !v);
       },
       escape: () => {
-        // 优先关弹窗，再退沉浸
+        // 优先关弹窗，再退专注
         if (inSearchOpen) closeInSearch();
         else if (cheatsheetOpen) setCheatsheetOpen(false);
         else if (cmdOpen) setCmdOpen(false);
         else if (focus) setFocus(false);
       },
     },
-    { allowInEditable: ["?", "ctrl+shift+f", "ctrl+f", "meta+f"] }
+    { allowInEditable: ["?", "ctrl+shift+f", "ctrl+alt+f", "ctrl+f", "meta+f"] }
   );
 
   // ---------- 大纲 / 打字机 / 排版偏好 ----------
@@ -1843,7 +1863,7 @@ export default function Editor() {
             variant="ghost"
             size="sm"
             className="h-8"
-            title="专注模式（Esc 退出）"
+            title="专注模式（Ctrl+Shift+F / Esc 退出）"
             onClick={() => {
               void flushSave();
               setFocus(true);
@@ -1899,7 +1919,7 @@ export default function Editor() {
                 variant="ghost"
                 size="icon"
                 className="h-7 w-7"
-                title="全书搜索（Ctrl+Shift+F / FTS5）"
+                title="全书搜索（Ctrl+Alt+F / FTS5）"
                 onClick={() => setFtsOpen(true)}
               >
                 <Search className="h-4 w-4" />
@@ -2790,7 +2810,7 @@ export default function Editor() {
           dailyGoal={novel?.daily_goal ?? null}
         />
 
-        {/* 全书搜索（Ctrl+Shift+F / FTS5） */}
+        {/* 全书搜索（Ctrl+Alt+F / FTS5） */}
         <FullTextSearch
           open={ftsOpen}
           onOpenChange={setFtsOpen}

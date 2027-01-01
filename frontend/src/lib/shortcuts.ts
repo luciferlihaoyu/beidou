@@ -86,13 +86,14 @@ export const SHORTCUTS: ShortcutEntry[] = [
 
   { key: "ctrl+k", label: "命令面板", desc: "搜索 / 跳转 / 动作（仿 Notion/Slack）", section: "导航" },
   { key: "ctrl+f", label: "章内查找替换", desc: "打开章内搜索替换浮动条（编辑器内）", section: "导航" },
-  { key: "ctrl+shift+f", label: "全文搜索", desc: "打开资料库全文搜索（人物/设定/章/资料卡）", section: "导航" },
+  { key: "ctrl+alt+f", label: "全文搜索", desc: "打开资料库全文搜索（人物/设定/章/资料卡）", section: "导航" },
   { key: "ctrl+g", label: "跳到章节", desc: "弹章节跳转", section: "导航" },
 
-  { key: "f11", label: "沉浸模式", desc: "全屏写作（隐藏所有 chrome）", section: "视图" },
+  { key: "f11", label: "专注模式", desc: "一键无干扰写作态（隐藏侧栏/顶栏/面板）", section: "视图" },
+  { key: "ctrl+shift+f", label: "专注模式", desc: "进入无干扰写作态；已专注时退出；全文搜索开着先关弹窗", section: "视图" },
   { key: "ctrl+shift+t", label: "打字机", desc: "开关打字机模式（光标居中）", section: "视图" },
   { key: "?", label: "快捷键速查", desc: "打开当前快捷键速查面板", section: "视图" },
-  { key: "escape", label: "取消", desc: "关闭弹窗 / 退出沉浸模式", section: "视图" },
+  { key: "escape", label: "取消", desc: "关闭弹窗 / 退出专注模式", section: "视图" },
 ];
 
 /** 给 SHORTCUTS 排序后的速查（按 section + label） */
