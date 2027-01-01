@@ -44,6 +44,7 @@ import {
   Quote,
   MessageSquareQuote,
   Eraser,
+  ShieldAlert,
 } from "lucide-react";
 import { toast } from "sonner";
 import AppShell from "@/components/AppShell";
@@ -60,6 +61,7 @@ import EditorThemeSettings from "@/components/EditorThemeSettings";
 import ExportDialog from "@/components/ExportDialog";
 import PolishDialog from "@/components/PolishDialog";
 import FormatDialog from "@/components/FormatDialog";
+import CensorPanel from "@/components/CensorPanel";
 import QualityRadar from "@/components/QualityRadar";
 import RecycleBinView, { type RestoredPayload } from "@/components/RecycleBin";
 import {
@@ -383,6 +385,8 @@ export default function Editor() {
   const [hooksOpen, setHooksOpen] = useState(false);
   // 一键排版预览层（批次六 c3）：先 dry_run 预览，确认后再应用落库
   const [formatOpen, setFormatOpen] = useState(false);
+  // 敏感词检测面板（批次六 c7）：发布前自检 + 词库/白名单管理
+  const [censorOpen, setCensorOpen] = useState(false);
   const [reformatting, setReformatting] = useState(false);
   const [todayWords, setTodayWords] = useState(0);
   const [sessionChars, setSessionChars] = useState(0);
@@ -1177,6 +1181,34 @@ export default function Editor() {
     }
     await flushSave();
     setFormatOpen(true);
+  }
+
+  /**
+   * 敏感词检测（批次六 c7）：先 flushSave 把编辑器最新正文落盘，再打开面板。
+   * 面板调 POST /chapters/{id}/censor-check——后端读的是服务端正文，
+   * 不先落盘就会拿 1.2s 防抖窗口里的旧内容做检测（与一键排版同款处理）。
+   */
+  async function openCensorCheck() {
+    if (activeId === null) {
+      toast.error("请先选择章节");
+      return;
+    }
+    await flushSave();
+    setCensorOpen(true);
+  }
+
+  /**
+   * 点击命中项 → 在编辑器里定位并选中那一段（批次六 c7）。
+   * pos 是后端「去标签正文」的纯文本偏移；TiptapEditor.selectPlainText 按同一口径换算成
+   * 文档位置。正文在检测后被改过 → 找不到就提示重检，绝不跳到错误位置。
+   */
+  function locateCensorHit(pos: number | null, word: string | null) {
+    if (pos === null || !word) {
+      toast.info("这一项没有可定位的位置（如重复段落），请按片段人工查看");
+      return;
+    }
+    const ok = editorRef.current?.selectPlainText(pos, word) ?? false;
+    if (!ok) toast.info("正文已改动，未找到该处——请重新检测");
   }
 
   /**
@@ -2601,6 +2633,17 @@ export default function Editor() {
                   >
                     <AlignJustify className="h-3.5 w-3.5" />
                   </Button>
+                  {/* 敏感词检测（批次六 c7）：发书前自检——命中列表可点击定位 + 词库/白名单管理 */}
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className={`h-7 w-7 sm:h-5 sm:w-5 ${censorOpen ? "text-primary" : ""}`}
+                    title="敏感词检测（发布前自检，非内容审查）"
+                    disabled={activeId === null}
+                    onClick={() => void openCensorCheck()}
+                  >
+                    <ShieldAlert className="h-3.5 w-3.5" />
+                  </Button>
                   {/* 排版与标点：标点快修（前端即时替换，自动快照）+ 输入时自动转标点。
                       与工具条的「一键排版」（服务端规则集，先预览后应用）区分命名，避免两处同名混淆。 */}
                   <DropdownMenu>
@@ -3277,6 +3320,15 @@ export default function Editor() {
           editorRef.current?.insertAtCursor(hook.insert_text);
           setHooksOpen(false);
         }}
+      />
+
+      {/* 敏感词检测面板（批次六 c7）：命中列表（点击定位）+ 词库/白名单管理 */}
+      <CensorPanel
+        open={censorOpen}
+        onOpenChange={setCensorOpen}
+        novelId={novelId}
+        chapterId={activeId}
+        onLocate={locateCensorHit}
       />
 
       {/* 常用词库面板：分类分组 + 点击插入光标处 + 增删改 */}

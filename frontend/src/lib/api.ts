@@ -484,6 +484,71 @@ export const hooksApi = {
   },
 };
 
+/** 发布前敏感词自检（批次六 c7）命中项：pos/length 是**去标签后正文（纯文本）**的偏移，
+ *  pos=null 表示该问题没有可定位的位置（如「重复填充」）。 */
+export interface CensorHit {
+  pos: number | null;
+  length: number;
+  snippet: string;
+  word: string | null;
+  category: string;
+  level: "block" | "fix" | "review";
+  /** 可直接替换的表达；红线档一律 null（本模块不给绕审写法） */
+  suggestion: string | null;
+  /** 类别级合规改法（censor.py 的 why/how 口径） */
+  advice: string;
+}
+
+export interface CensorCheckResult {
+  hits: CensorHit[];
+  total: number;
+  summary: { block: number; fix: number; review: number };
+  /** 诚实边界声明（后端单一来源，前端直接展示） */
+  note: string;
+}
+
+export interface CensorWord {
+  id: number;
+  word: string;
+  category: string;
+  enabled: boolean;
+  /** true = 内置词库里的词（这一行是它的启停开关，不是新增词） */
+  builtin: boolean;
+  created_at: string;
+}
+
+export interface CensorWhitelistItem {
+  id: number;
+  word: string;
+  created_at: string;
+}
+
+/** 敏感词自检：检测 + 词库/白名单管理（批次六 c7，端点随 settings 路由惯例） */
+export const censorApi = {
+  check: (novelId: number, chapterId: number) =>
+    api.post<CensorCheckResult>(
+      `/api/novels/${novelId}/chapters/${chapterId}/censor-check`
+    ),
+  words: (novelId: number) =>
+    api.get<CensorWord[]>(`/api/novels/${novelId}/settings/censor/words`),
+  addWord: (novelId: number, data: { word: string; category?: string; enabled?: boolean }) =>
+    api.post<CensorWord>(`/api/novels/${novelId}/settings/censor/words`, data),
+  updateWord: (novelId: number, id: number, data: { enabled?: boolean; category?: string }) =>
+    api.put<CensorWord>(`/api/novels/${novelId}/settings/censor/words/${id}`, data),
+  removeWord: (novelId: number, id: number) =>
+    api.delete<{ ok: boolean }>(`/api/novels/${novelId}/settings/censor/words/${id}`),
+  seedWords: (novelId: number) =>
+    api.post<{ added: number; total: number; seed_total: number }>(
+      `/api/novels/${novelId}/settings/censor/words/seed`
+    ),
+  whitelist: (novelId: number) =>
+    api.get<CensorWhitelistItem[]>(`/api/novels/${novelId}/settings/censor/whitelist`),
+  addWhitelist: (novelId: number, word: string) =>
+    api.post<CensorWhitelistItem>(`/api/novels/${novelId}/settings/censor/whitelist`, { word }),
+  removeWhitelist: (novelId: number, id: number) =>
+    api.delete<{ ok: boolean }>(`/api/novels/${novelId}/settings/censor/whitelist/${id}`),
+};
+
 export interface AIConfig {
   id: number;
   name: string;

@@ -7,6 +7,7 @@ import { Reference } from "@/extensions/Reference";
 import AIBubbleMenu from "@/components/editor/AIBubbleMenu";
 import { type EditorTheme, buildImageBackground, buildLineBackground, DEFAULT_THEME, textColorForBg } from "@/lib/editorTheme";
 import { resolveTyped } from "@/lib/punctRules";
+import { buildPlainIndex, findWordRange, type DocLike } from "@/lib/plainIndex";
 
 /** 章内标题大纲条目：pos 为文档绝对位置，供跳转与缩进展示 */
 export interface OutlineItem {
@@ -23,6 +24,10 @@ export interface EditorHandle {
   getText: () => string;
   /** 跳转到指定标题位置（大纲面板点击用） */
   jumpToHeading: (pos: number) => void;
+  /** 按「去标签正文（纯文本）」偏移定位并选中一段（敏感词检测点击命中项用）。
+   *  offset/word 来自后端 censor-check；正文已改动导致对不上时按 word 首次出现兜底，
+   *  仍找不到返回 false（调用方提示重检，绝不跳到错误位置）。 */
+  selectPlainText: (offset: number, word: string) => boolean;
   /** 插入块引用：人物 / 设定 / 伏笔，渲染为带色 chip + 浮卡预览 */
   insertReference: (kind: "char" | "setting" | "foreshadow", target: string) => void;
   /** 取底层 Tiptap Editor 实例（章内搜索替换 / 光标拆分等高级操作用；销毁后返回 null） */
@@ -205,6 +210,18 @@ export default function TiptapEditor({
           // 重挂载窗口内 handle 可能仍指向已销毁实例，向销毁 view dispatch 会抛错
           if (!editor || editor.isDestroyed) return;
           editor.chain().setTextSelection(pos).scrollIntoView().focus().run();
+        },
+        selectPlainText: (offset: number, word: string) => {
+          if (!editor || editor.isDestroyed || !word) return false;
+          // 换算逻辑在 lib/plainIndex.ts（纯函数，有脚本单测）；这里只负责选区与滚动
+          const range = findWordRange(
+            buildPlainIndex(editor.state.doc as unknown as DocLike),
+            offset,
+            word
+          );
+          if (!range) return false;
+          editor.chain().setTextSelection(range).scrollIntoView().focus().run();
+          return true;
         },
         insertReference: (kind, target) => {
           if (!editor || editor.isDestroyed || !target) return;

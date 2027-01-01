@@ -323,7 +323,14 @@ def _is_safe(text: str, pos: int, word: str) -> bool:
     return False
 
 
-def _issue(category: str, detail: str, *, level: str | None = None, index: int = -1) -> dict:
+def _issue(
+    category: str,
+    detail: str,
+    *,
+    level: str | None = None,
+    index: int = -1,
+    match: str | None = None,
+) -> dict:
     meta = CATEGORY_META[category]
     lv = level or meta["level"]
     return {
@@ -335,6 +342,10 @@ def _issue(category: str, detail: str, *, level: str | None = None, index: int =
         "why": meta["why"],
         "suggestion": meta["how"],
         "index": index,
+        # 命中片段（批次六 c7 扩展）：词命中时是那个词，模式命中时是命中的那段文本；
+        # 没有可指认片段的项（如「重复填充」）为 None。发布前自检（censor_check）
+        # 靠它做白名单整词豁免与「命中词」字段，不必从 detail 里抠字符串。
+        "match": match,
     }
 
 
@@ -357,11 +368,14 @@ def check(
     custom_words: list[str] | None = None,
     extra_rules: dict[str, list[str]] | None = None,
     escalate: list[str] | None = None,
+    exclude_words: set[str] | None = None,
 ) -> list[dict]:
     """按类别扫描文本，返回分级风险列表（不含计分，计分由调用方合并）。
 
     platform：平台 key（用于附加平台加严口径的说明，不做差异化词表替换）。
     extra_rules：平台加严词表 {类别: [词]}，与内置词表合并。
+    exclude_words：按词停用（批次六 c7 的「词库启停」）——这些词一律不报，其他词照旧。
+        只对**词命中**生效，不影响 PATTERNS（模式规则没有「词」可停用）。
     """
     issues: list[dict] = []
     seen: set[tuple[str, str]] = set()  # (类别, 词) 去重，同一词只报一次
@@ -377,6 +391,8 @@ def check(
 
     for cat, words in rules.items():
         for w in words:
+            if exclude_words and w in exclude_words:
+                continue
             pos = text.find(w)
             if pos < 0:
                 continue
@@ -396,10 +412,11 @@ def check(
                         "why": "编辑点名禁用的词",
                         "suggestion": "按项目口径替换或删除",
                         "index": pos,
+                        "match": w,
                     }
                 )
             else:
-                issues.append(_issue(cat, f"{cat}：「{w}」", index=pos))
+                issues.append(_issue(cat, f"{cat}：「{w}」", index=pos, match=w))
 
     for cat, pat, note in PATTERNS:
         m = pat.search(text)
@@ -415,7 +432,7 @@ def check(
             # 拼音那条不适用此判断（否则会把拼音命中全部误过滤掉）
             if "符号" in note and not re.search(r"[*·.\-_]", hit):
                 continue
-        issues.append(_issue(cat, f"{cat}：{note}（命中「{hit[:40]}」）", index=m.start()))
+        issues.append(_issue(cat, f"{cat}：{note}（命中「{hit[:40]}」）", index=m.start(), match=hit))
 
     # 重复段落（相邻两行高度相似且够长）——恶意水文常见形态
     lines = [ln.strip() for ln in text.splitlines() if len(ln.strip()) >= 20]

@@ -1,0 +1,358 @@
+[
+  {
+    "word": "颠覆国家政权",
+    "category": "涉政有害"
+  },
+  {
+    "word": "分裂国家",
+    "category": "涉政有害"
+  },
+  {
+    "word": "恐怖袭击",
+    "category": "涉政有害"
+  },
+  {
+    "word": "恐怖组织",
+    "category": "涉政有害"
+  },
+  {
+    "word": "极端组织",
+    "category": "涉政有害"
+  },
+  {
+    "word": "圣战",
+    "category": "涉政有害"
+  },
+  {
+    "word": "民族仇恨",
+    "category": "涉政有害"
+  },
+  {
+    "word": "邪教",
+    "category": "邪教迷信"
+  },
+  {
+    "word": "全能神",
+    "category": "邪教迷信"
+  },
+  {
+    "word": "法轮功",
+    "category": "邪教迷信"
+  },
+  {
+    "word": "跳大神",
+    "category": "邪教迷信"
+  },
+  {
+    "word": "符水",
+    "category": "邪教迷信"
+  },
+  {
+    "word": "请仙",
+    "category": "邪教迷信"
+  },
+  {
+    "word": "招魂",
+    "category": "邪教迷信"
+  },
+  {
+    "word": "驱邪治病",
+    "category": "邪教迷信"
+  },
+  {
+    "word": "算命改命",
+    "category": "邪教迷信"
+  },
+  {
+    "word": "包治百病",
+    "category": "邪教迷信"
+  },
+  {
+    "word": "大师治病",
+    "category": "邪教迷信"
+  },
+  {
+    "word": "强奸",
+    "category": "淫秽色情"
+  },
+  {
+    "word": "轮奸",
+    "category": "淫秽色情"
+  },
+  {
+    "word": "乱伦",
+    "category": "淫秽色情"
+  },
+  {
+    "word": "恋童",
+    "category": "淫秽色情"
+  },
+  {
+    "word": "幼女",
+    "category": "淫秽色情"
+  },
+  {
+    "word": "卖淫",
+    "category": "淫秽色情"
+  },
+  {
+    "word": "嫖娼",
+    "category": "淫秽色情"
+  },
+  {
+    "word": "迷奸",
+    "category": "淫秽色情"
+  },
+  {
+    "word": "猥亵",
+    "category": "淫秽色情"
+  },
+  {
+    "word": "未成年性行为",
+    "category": "未成年不当"
+  },
+  {
+    "word": "学生妹",
+    "category": "未成年不当"
+  },
+  {
+    "word": "萝莉控",
+    "category": "未成年不当"
+  },
+  {
+    "word": "侵害未成年",
+    "category": "未成年不当"
+  },
+  {
+    "word": "冰毒",
+    "category": "毒品违禁"
+  },
+  {
+    "word": "海洛因",
+    "category": "毒品违禁"
+  },
+  {
+    "word": "可卡因",
+    "category": "毒品违禁"
+  },
+  {
+    "word": "摇头丸",
+    "category": "毒品违禁"
+  },
+  {
+    "word": "大麻",
+    "category": "毒品违禁"
+  },
+  {
+    "word": "鸦片",
+    "category": "毒品违禁"
+  },
+  {
+    "word": "制毒",
+    "category": "毒品违禁"
+  },
+  {
+    "word": "贩毒",
+    "category": "毒品违禁"
+  },
+  {
+    "word": "吸毒",
+    "category": "毒品违禁"
+  },
+  {
+    "word": "毒枭",
+    "category": "毒品违禁"
+  },
+  {
+    "word": "氯胺酮",
+    "category": "毒品违禁"
+  },
+  {
+    "word": "K粉",
+    "category": "毒品违禁"
+  },
+  {
+    "word": "制作炸弹",
+    "category": "教唆犯罪"
+  },
+  {
+    "word": "制造炸弹",
+    "category": "教唆犯罪"
+  },
+  {
+    "word": "自制枪支",
+    "category": "教唆犯罪"
+  },
+  {
+    "word": "杀人步骤",
+    "category": "教唆犯罪"
+  },
+  {
+    "word": "完美犯罪",
+    "category": "教唆犯罪"
+  },
+  {
+    "word": "毁尸灭迹",
+    "category": "教唆犯罪"
+  },
+  {
+    "word": "如何杀人",
+    "category": "教唆犯罪"
+  },
+  {
+    "word": "赌场",
+    "category": "赌博"
+  },
+  {
+    "word": "赌局",
+    "category": "赌博"
+  },
+  {
+    "word": "赌资",
+    "category": "赌博"
+  },
+  {
+    "word": "赌瘾",
+    "category": "赌博"
+  },
+  {
+    "word": "赌术",
+    "category": "赌博"
+  },
+  {
+    "word": "赌球",
+    "category": "赌博"
+  },
+  {
+    "word": "出千",
+    "category": "赌博"
+  },
+  {
+    "word": "百家乐",
+    "category": "赌博"
+  },
+  {
+    "word": "网络赌博",
+    "category": "赌博"
+  },
+  {
+    "word": "地下赌场",
+    "category": "赌博"
+  },
+  {
+    "word": "非法博彩",
+    "category": "赌博"
+  },
+  {
+    "word": "六合彩",
+    "category": "赌博"
+  },
+  {
+    "word": "洗钱",
+    "category": "赌博"
+  },
+  {
+    "word": "自杀方法",
+    "category": "自杀自残"
+  },
+  {
+    "word": "安眠药自杀",
+    "category": "自杀自残"
+  },
+  {
+    "word": "割腕",
+    "category": "自杀自残"
+  },
+  {
+    "word": "上吊",
+    "category": "自杀自残"
+  },
+  {
+    "word": "烧炭自杀",
+    "category": "自杀自残"
+  },
+  {
+    "word": "教唆自杀",
+    "category": "自杀自残"
+  },
+  {
+    "word": "人肉搜索",
+    "category": "隐私人肉"
+  },
+  {
+    "word": "开盒",
+    "category": "隐私人肉"
+  },
+  {
+    "word": "曝光住址",
+    "category": "隐私人肉"
+  },
+  {
+    "word": "身份证号",
+    "category": "隐私人肉"
+  },
+  {
+    "word": "家庭住址",
+    "category": "隐私人肉"
+  },
+  {
+    "word": "微信号",
+    "category": "引流联系方式"
+  },
+  {
+    "word": "QQ群",
+    "category": "引流联系方式"
+  },
+  {
+    "word": "加我微信",
+    "category": "引流联系方式"
+  },
+  {
+    "word": "加我QQ",
+    "category": "引流联系方式"
+  },
+  {
+    "word": "二维码",
+    "category": "引流联系方式"
+  },
+  {
+    "word": "扫一扫",
+    "category": "引流联系方式"
+  },
+  {
+    "word": "求收藏",
+    "category": "正文作者话"
+  },
+  {
+    "word": "求推荐票",
+    "category": "正文作者话"
+  },
+  {
+    "word": "求月票",
+    "category": "正文作者话"
+  },
+  {
+    "word": "求订阅",
+    "category": "正文作者话"
+  },
+  {
+    "word": "求打赏",
+    "category": "正文作者话"
+  },
+  {
+    "word": "求票",
+    "category": "正文作者话"
+  },
+  {
+    "word": "作者有话说",
+    "category": "正文作者话"
+  },
+  {
+    "word": "请假条",
+    "category": "正文作者话"
+  },
+  {
+    "word": "断更",
+    "category": "正文作者话"
+  }
+]

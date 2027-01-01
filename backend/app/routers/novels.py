@@ -90,6 +90,16 @@ async def create_novel(data: NovelIn, user: User = Depends(get_current_user), db
     db.add(novel)
     await db.commit()
     await db.refresh(novel)
+    # 批次六 c7：新书自动灌一份敏感词种子词库（可逐词启停的清单；内置词库本身永远在跑）。
+    # 灌库失败绝不影响建书——种子只是管理面板的起点，用 POST .../censor/words/seed 可重试。
+    try:
+        from ..censor_seed import seed_censor_words
+
+        await seed_censor_words(db, novel.id)
+    except Exception:  # noqa: BLE001  建书是主路径，种子失败不阻断
+        import logging
+
+        logging.getLogger("beidou.novels").warning("敏感词种子灌库失败（书已创建）", exc_info=True)
     return NovelOut.model_validate(novel)
 
 

@@ -14,7 +14,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..db import get_db
-from ..deps import count_words, count_words_split, get_owned_novel
+from ..deps import count_words, count_words_split, get_owned_chapter, get_owned_novel
 from ..models import Chapter, Novel, Volume
 from ..utils import chapter_display_title, order_chapters
 
@@ -467,7 +467,8 @@ async def format_chapter(
     - dry_run=true（默认）：不落库，返回 changes 规则计数汇总 + total + 一处前后对照示例；
     - dry_run=false：先存「一键排版前」manual 快照（快照失败即中止、不改正文），再落库
       新内容并同步字数与 FTS 索引（与拆章同款；存证链不挂钩——沿用 c2「其余内容写入
-      路径本轮不入链」的口径，见 tests/test_c2_evidence_chain.py 头注）。
+      路径本轮不入链」的口径，清单见 app/evidence_service.py 模块头注「未挂钩的内容
+      写入路径」，其中明确列着 c3 一键排版 apply）。
 
     幂等：对已规范内容 apply 返回 changed=false，不产生快照（不灌快照库）。
     排版规则与保守边界见 app/formatter.py 模块注释与 tests/test_c3_formatter.py 反例。
@@ -516,6 +517,28 @@ async def format_chapter(
         "word_count": chapter.word_count,
         "changed": True,
     }
+
+
+@router.post("/{chapter_id}/censor-check")
+async def censor_check_chapter(
+    chapter: Chapter = Depends(get_owned_chapter),
+    novel: Novel = Depends(get_owned_novel),
+    db: AsyncSession = Depends(get_db),
+):
+    """发布前敏感词自检（批次六 c7）：返回可定位的命中列表。
+
+    - 检测规则/分级/误报规避全部复用既有 ``app/censor.py``（不重建引擎）；
+    - 叠加**本书**词库（自定义词 / 内置词停用）与白名单（整词豁免，优先于词库）；
+    - ``pos``/``length`` 是**纯文本**（去标签后正文）偏移，不是 HTML 偏移；无位置的
+      问题（如「重复填充」）``pos`` 为 null；
+    - 鉴权随 ``get_owned_chapter``：未登录 401，别书章节/不存在 404。
+    - 诚实边界见 ``censor_check.NOTE``（随响应返回，前端直接展示）。
+    """
+    from ..censor_check import check_chapter
+    from ..utils import strip_html
+
+    plain = strip_html(chapter.content or "")
+    return await check_chapter(db, novel.id, plain)
 
 
 # ---------- B3 章节批量操作 ----------

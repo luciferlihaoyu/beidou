@@ -657,3 +657,52 @@ class EvidenceStamp(Base):
     tsr_b64: Mapped[str] = mapped_column(Text)  # 原始 TimeStampToken 的 base64（列表接口不外泄）
     gen_time: Mapped[datetime] = mapped_column()  # TSA 回的时间（UTC；可信度来自 TSA 背书）
     created_at: Mapped[datetime] = mapped_column(default=utcnow)  # 本机盖章落库时刻
+
+
+class CensorWord(Base):
+    """发布前敏感词自检的**词库行**（批次六 c7）：自定义词 + 内置词的启停开关。
+
+    语义（两条，写死在 censor_check.build_hits 的调用方）：
+    - `word` 命中内置词库（censor.RULES 里任一词）→ 本行是**该内置词的开关**：
+      enabled=False 时该词不报（`censor.check(exclude_words=…)`），enabled=True 即默认行为；
+    - `word` 不在内置词库 → 本行是**自定义词**：enabled=True 时按 `category` 参与检测
+      （category="自定义" 走 censor.check(custom_words=…) 的既有档位 fix）。
+    种子词（censor_seed.py）就是一批内置词，预先灌成 enabled=True 的行，供作者逐词启停。
+
+    - 按书隔离（novel_id FK CASCADE）：词库/白名单是「这本书的口径」，跨书共用会互相污染；
+      CRUD 鉴权随 get_owned_novel（未登录 401 / 别书 404）。
+    - (novel_id, word) 唯一：重复加词返回 409，绝不静默复用旧行（重复行会让启停出现二义）。
+    - 新表由 db.init_db 的 create_all 自动建（evidence_chain / censor_whitelist 同口径）。
+    - 诚实边界：**词库不是平台确切屏蔽词表**，需长期维护；首轮只给种子词。
+    """
+
+    __tablename__ = "censor_words"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    novel_id: Mapped[int] = mapped_column(ForeignKey("novels.id", ondelete="CASCADE"), index=True)
+    word: Mapped[str] = mapped_column(String(100))
+    # 内置词的类别由内置词库钉死（写入时校验）；自定义词默认「自定义」
+    category: Mapped[str] = mapped_column(String(50), default="自定义")
+    enabled: Mapped[bool] = mapped_column(default=True)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+    __table_args__ = (UniqueConstraint("novel_id", "word", name="uq_censor_words_novel_word"),)
+
+
+class CensorWhitelist(Base):
+    """发布前敏感词自检的**白名单**（批次六 c7）：整词豁免，优先于词库与内置词库。
+
+    - 命中白名单的词**一律不报**（无论来自内置词库、自定义词还是模式规则的命中片段）。
+    - 只做**整词**豁免，不做上下文/子串豁免：上下文误报由 censor.SAFE_COMPOUNDS 内置处理。
+    - 按书隔离（novel_id FK CASCADE）；(novel_id, word) 唯一，重复加 409。
+    - 新表由 db.init_db 的 create_all 自动建。
+    """
+
+    __tablename__ = "censor_whitelist"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    novel_id: Mapped[int] = mapped_column(ForeignKey("novels.id", ondelete="CASCADE"), index=True)
+    word: Mapped[str] = mapped_column(String(100))
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+    __table_args__ = (UniqueConstraint("novel_id", "word", name="uq_censor_whitelist_novel_word"),)
