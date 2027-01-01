@@ -561,3 +561,34 @@ async def test_list_created_at_is_utc_with_z(world):
     iso = resp.json()[0]["created_at"]
     assert iso.endswith("Z"), f"created_at 应为带 Z 的 UTC ISO，实际 {iso!r}"
     assert datetime.fromisoformat(iso.replace("Z", "+00:00")).tzinfo is not None
+
+
+@pytest.mark.asyncio
+async def test_append_link_rollback_does_not_break_put(world, monkeypatch):
+    """并发碰撞回归（C-1）：append_link 撞 (novel_id, seq) 唯一约束时会 rollback 重试，
+    rollback 令本 session 的 ORM 对象全部 expire（连主键）。若路由不刷新就返回，
+    _ordered_with_numbers 访问 novel.id 触发同步 lazy load → MissingGreenlet → PUT 500。
+    这里用"append_link 先 rollback 再正常追加"模拟该路径：PUT 必须 200 且链自洽。"""
+    SL, _, _, novel_a, _, chapter_id = world
+    resp, client = await _put_content(novel_a, chapter_id, "<p>撞车前一版</p>")
+    await client.aclose()
+    assert resp.status_code == 200
+
+    real_append = evidence_service.append_link
+
+    async def colliding_append(db, novel_id, chapter_id_, content):
+        # 模拟撞约束重试路径的副作用：rollback 使 session 内对象全部 expire
+        await db.rollback()
+        return await real_append(db, novel_id, chapter_id_, content)
+
+    monkeypatch.setattr(evidence_service, "append_link", colliding_append)
+
+    resp, client = await _put_content(novel_a, chapter_id, "<p>撞车这一版</p>")
+    await client.aclose()
+    assert resp.status_code == 200, "rollback 后必须刷新 ORM 对象，否则 PUT 会 500（MissingGreenlet）"
+    assert resp.json()["content"] == "<p>撞车这一版</p>"
+
+    client = AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+    r = await client.get(_CHAIN_URL.format(nid=novel_a) + "/verify")
+    await client.aclose()
+    assert r.json() == {"ok": True, "broken_at": None, "total": 2}, "链必须自洽（2 环）"

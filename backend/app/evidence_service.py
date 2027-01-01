@@ -20,6 +20,8 @@ hash 拼接格式（写死常量，改动即断旧链，任何调整必须同步
 未挂钩的内容写入路径（本轮最小挂接，只有 chapters.update_chapter 的内容变化路径入链）：
 - create_chapter（POST 建空章，无 content）
 - split_chapter 拆章
+- c3 一键排版 apply（chapters.py format_chapter，只落快照+改正文，不入链）
+- ai_import.py 的 AI 拆章导入建章（Chapter(content=html)）
 - batch.py 的 AI 批量生成 / 润色 / 重写
 - ai_factory.py 的正文生成写回
 - search.py 的全文替换
@@ -84,6 +86,11 @@ async def append_link(db: AsyncSession, novel_id: int, chapter_id: int, content:
 
     并发：见模块头注"并发边界"——(novel_id, seq) 唯一约束兜底，撞约束则 rollback
     重读尾环重试，最多 _MAX_APPEND_RETRIES 次；仍失败抛出（调用方兜底）。
+
+    ⚠️ 副作用：重试路径的 ``db.rollback()`` 会回滚**调用方本 session 的整个事务**并把
+    该 session 的 ORM 对象全部 expire。调用方必须已把要保留的改动 commit 掉，且在调用
+    之后显式 refresh 自己还要用的 ORM 对象（chapters.update_chapter 的用法，见其中
+    "rollback 会 expire" 注释与并发碰撞回归用例）。
     """
     last_err: IntegrityError | None = None
     for _ in range(_MAX_APPEND_RETRIES + 1):

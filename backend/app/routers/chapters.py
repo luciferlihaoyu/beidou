@@ -303,12 +303,18 @@ async def update_chapter(
     if data.content is not None and data.content != old_content_snapshot:
         from ..evidence_service import append_link
 
+        # 先把 id 取成 int：append_link 并发撞 (novel_id, seq) 唯一约束时会 rollback 重试，
+        # rollback 会把本 session 的 ORM 对象全部 expire（连主键一起）——之后访问
+        # novel.id / chapter.id 会触发同步 lazy load，在 async 下直接 MissingGreenlet → 500。
+        nid, cid = novel.id, chapter.id
         try:
-            await append_link(db, novel.id, chapter.id, data.content)
+            await append_link(db, nid, cid, data.content)
         except Exception:  # noqa: BLE001  存证失败不影响编辑
-            logger.error(
-                "存证链追加失败 chapter=%s novel=%s", chapter.id, novel.id, exc_info=True
-            )
+            logger.error("存证链追加失败 chapter=%s novel=%s", cid, nid, exc_info=True)
+        # 无论成功/失败都显式刷新（rollback 后对象处于 expired 态）：保证返回路径
+        # （_ordered_with_numbers / _out）能正常取属性。见 tests 的并发碰撞回归用例。
+        await db.refresh(novel)
+        await db.refresh(chapter)
     pairs = await _ordered_with_numbers(novel, db)
     number = next(n for c, n in pairs if c.id == chapter.id)
     return _out(chapter, number)

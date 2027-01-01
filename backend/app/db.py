@@ -247,6 +247,12 @@ async def _migrate():
         await conn.execute(
             text("CREATE INDEX IF NOT EXISTS ix_snap_chapter_created ON chapter_snapshots (chapter_id, created_at)")
         )
+        # 批次六 c2 存证链：(novel_id, seq) 唯一索引兜底。create_all 只给新表带约束，
+        # 不会给"已存在但缺约束"的旧表补——这句幂等补上（表由 create_all 先建，必存在）。
+        await conn.execute(
+            text("CREATE UNIQUE INDEX IF NOT EXISTS uq_evidence_chain_novel_seq ON evidence_chain (novel_id, seq)")
+        )
+
         # FTS5 全文搜索虚拟表（P3-1）
         from .search_fts import ensure_fts
 
