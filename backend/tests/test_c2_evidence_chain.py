@@ -470,3 +470,94 @@ async def test_verify_recomputes_with_db_roundtrip_created_at(world):
         "round-trip 后必须仍能重算复现（created_at 归一化是关键）"
     )
     await client.aclose()
+
+
+# ---------- F. 返工补强（2027-01-01 独立评审 rv-c2-evidence-b 返工项） ----------
+
+
+@pytest.mark.asyncio
+async def test_verify_detects_seq_not_starting_at_one(world):
+    """seq 连续性检查必须有牙：首环 seq=2（prev_hash=genesis、hash 重算正确）。
+
+    这是唯一只有「seq 连续」那道检查能抓住的形状——prev_hash 衔接与 hash 重算都过。
+    把 evidence_service.verify_chain 的 `link.seq != expected_seq` 拿掉，本用例必红。
+    """
+    SL, _, _, novel_a, _, _ = world
+    now = datetime(2027, 1, 1, 12, 0, 0)
+    csha = content_sha256_of("<p>只有seq不对</p>")
+    h = compute_hash(GENESIS_PREV_HASH, 1, csha, now)
+    async with SL() as s:
+        await s.execute(
+            text(
+                "INSERT INTO evidence_chain (novel_id, chapter_id, seq, content_sha256, prev_hash, hash, created_at)"
+                " VALUES (:nid, 1, 2, :c, :p, :h, :t)"
+            ),
+            {"nid": novel_a, "c": csha, "p": GENESIS_PREV_HASH, "h": h, "t": now.strftime("%Y-%m-%d %H:%M:%S.%f")},
+        )
+        await s.commit()
+    client = AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+    resp = await client.get(_CHAIN_URL.format(nid=novel_a) + "/verify")
+    assert resp.json() == {"ok": False, "broken_at": 2, "total": 1}, (
+        "seq 不从 1 起（断号/被挪动）必须被 seq 连续性检查抓住"
+    )
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_verify_detects_deleted_middle_link(world):
+    """删掉中间一环（链尾未动）→ verify 红，broken_at 指向缺口后的第一环。"""
+    SL, _, _, novel_a, _, chapter_id = world
+    for i in range(3):
+        resp, client = await _put_content(novel_a, chapter_id, f"<p>删中{i}</p>")
+        await client.aclose()
+    async with SL() as s:
+        await s.execute(
+            text("DELETE FROM evidence_chain WHERE novel_id=:nid AND seq=2"), {"nid": novel_a}
+        )
+        await s.commit()
+    client = AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+    resp = await client.get(_CHAIN_URL.format(nid=novel_a) + "/verify")
+    assert resp.json() == {"ok": False, "broken_at": 3, "total": 2}, (
+        "删中间环 → 剩余 1,3 → 第 3 环处 seq 断号+prev 不接，broken_at=3"
+    )
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_duplicate_seq_rejected_by_unique_constraint(world):
+    """(novel_id, seq) 唯一约束存在：并发抢同一 seq 只能失败（fail-closed），不会写出重复环。"""
+    from sqlalchemy.exc import IntegrityError
+
+    SL, _, _, novel_a, _, chapter_id = world
+    resp, client = await _put_content(novel_a, chapter_id, "<p>一环</p>")
+    await client.aclose()
+    async with SL() as s:
+        with pytest.raises(IntegrityError):
+            await s.execute(
+                text(
+                    "INSERT INTO evidence_chain (novel_id, chapter_id, seq, content_sha256, prev_hash, hash, created_at)"
+                    " VALUES (:nid, 1, 1, :c, :p, :h, '2027-01-01 12:00:00.000000')"
+                ),
+                {"nid": novel_a, "c": "a" * 64, "p": GENESIS_PREV_HASH, "h": "b" * 64},
+            )
+            await s.commit()
+        await s.rollback()
+    # 约束拦下后链仍自洽（原来那环没被弄坏）
+    client = AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+    resp = await client.get(_CHAIN_URL.format(nid=novel_a) + "/verify")
+    assert resp.json() == {"ok": True, "broken_at": None, "total": 1}
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_list_created_at_is_utc_with_z(world):
+    """接口 created_at 必须带时区（UTC 的 Z）——否则前端按本地时区解析会早 8 小时。"""
+    SL, _, _, novel_a, _, chapter_id = world
+    resp, client = await _put_content(novel_a, chapter_id, "<p>时区</p>")
+    await client.aclose()
+    client = AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+    resp = await client.get(_CHAIN_URL.format(nid=novel_a))
+    await client.aclose()
+    iso = resp.json()[0]["created_at"]
+    assert iso.endswith("Z"), f"created_at 应为带 Z 的 UTC ISO，实际 {iso!r}"
+    assert datetime.fromisoformat(iso.replace("Z", "+00:00")).tzinfo is not None

@@ -296,10 +296,10 @@ async def update_chapter(
         except Exception:  # noqa: BLE001  快照失败不影响章节保存
             pass
     # 批次六 c2 创作存证链：**内容实际变化**（非 None 且与旧值不同）才追加一环。
-    # 同内容重复保存 / 仅标题·状态·标签变化不入链（自动保存不灌链）；存证失败
-    # 不影响章节保存主流程（与快照挂钩同款容错）。其余内容写入路径（拆章/批量
-    # AI 生成/夜间管线/搜索替换/废纸篓恢复等）本轮不挂钩——诚实边界见
-    # tests/test_c2_evidence_chain.py 头注。
+    # 同内容重复保存 / 仅标题·状态·标签变化不入链。注意：前端 1.2s 防抖自动保存
+    # 带内容就 PUT，**会入链**（每次内容变化一环；链无节流无封顶，与 auto 快照的
+    # 600s 节流不同）。存证失败不影响章节保存主流程（与快照挂钩同款容错）。
+    # 其余内容写入路径本轮不挂钩——清单见 evidence_service.py 模块头注"未挂钩"。
     if data.content is not None and data.content != old_content_snapshot:
         from ..evidence_service import append_link
 

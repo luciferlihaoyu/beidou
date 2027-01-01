@@ -11,8 +11,9 @@ import { ScrollArea } from "@/components/ui/scroll-area";
  *
  * - 链列表：seq / 章节 / 时间 / 指纹缩略（悬停可看完整指纹）；
  * - "验链"按钮：服务端重算整条链逐环比对，ok 绿 / broken_at 红并标出断点；
- * - 诚实边界（tier-1）：只防"单行篡改/误改"，不防"整库替换"（攻击者整库重写可造
- *   新链）；外部可信时间戳属 tier-2（批次六 c4），本面板不承诺防整库替换。
+ * - 诚实边界（tier-1）：只防"链内单行被改/断环"，不防"整库替换"（攻击者整库重写可造
+ *   新链）、**链尾截断不可检出**（删掉最后几环，剩余链依然自洽）；外部可信时间戳属
+ *   tier-2（批次六 c4），本面板不承诺防整库替换。
  */
 
 interface EvidenceLink {
@@ -98,7 +99,7 @@ export default function EvidencePanel({ novelId }: { novelId: number }) {
             {result.ok ? (
               <span className="flex items-center gap-1.5">
                 <CheckCircle2 className="h-4 w-4 shrink-0" />
-                验链通过：共 {result.total} 环，全部完好，内容未被篡改。
+                验链通过：共 {result.total} 环，链内各环自洽，未发现断链或改环。
               </span>
             ) : (
               <span className="flex items-center gap-1.5">
@@ -112,8 +113,9 @@ export default function EvidencePanel({ novelId }: { novelId: number }) {
 
       {/* 诚实边界提示（tier-1） */}
       <p className="text-xs text-muted-foreground">
-        存证链在本机数据库内成链，可发现单行被误改/篡改；但无法防范"整库替换"
-        （若整库被重写会生成全新链）。更高级别的外部可信时间戳将在后续版本提供。
+        存证链在本机数据库内成链，可发现链内单行被误改/篡改或断环；但无法防范"整库替换"
+        （若整库被重写会生成全新链），也无法检出链尾截断（删掉最后几环，剩余链依然自洽）。
+        更高级别的外部可信时间戳将在后续版本提供。
       </p>
 
       {/* 链列表 */}

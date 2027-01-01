@@ -602,7 +602,12 @@ class EvidenceChain(Base):
     - 挂接点在 chapters.update_chapter 的**内容实际变化**路径；verify 由服务端重算
       整条链逐环比对（prev_hash 衔接 + seq 连续 + hash 重算）。
     - 诚实边界（tier-1）：只防"单行篡改/误改"，不防"整库替换"（攻击者整库重写
-      可造新链）；tier-2 外部可信时间戳在批次六 c4。
+      可造新链）；**链尾截断不可检出**（删掉最后几环，剩下的链依然自洽）；
+      novel_id 不参与 hash（同用户两本书之间整链搬运后 verify 仍 ok）；
+      tier-2 外部可信时间戳在批次六 c4。
+    - 并发边界：append_link 无事务级锁，靠 (novel_id, seq) 唯一约束 fail-closed——
+      两个并发保存抢同一 seq 时后到者撞约束、rollback 重试（重读尾环），仍失败则
+      只丢这一环，**不会把链撞成重复 seq 的永久坏链**。
     - 新表由 db.init_db 的 create_all 自动建（t8 RevisionItem / t9 PublishPlan /
       t10 PublishSnapshot 同口径，无需 _ensure_column）。
     """
@@ -618,3 +623,10 @@ class EvidenceChain(Base):
     prev_hash: Mapped[str] = mapped_column(String(64))  # 上一环 hash；首环 = genesis（64 个 0）
     hash: Mapped[str] = mapped_column(String(64), index=True)  # 本环指纹
     created_at: Mapped[datetime] = mapped_column(default=utcnow)  # 参与哈希（经 created_at_str 归一化）
+
+    # (novel_id, seq) 唯一：并发 append_link 抢同一个 seq 时，后到者 IntegrityError
+    # （append_link 捕获后 rollback 重读尾环重试）——把"重复 seq 毁链"降级为"丢一环"
+    # （fail-closed）。同一条约束顺带提供 (novel_id, seq) 复合索引（verify/append 的
+    # ORDER BY seq 走它）。注意：SQLite 上 create_all 不会给已存在的旧表补约束，
+    # 本表在批次六首次部署才建，无历史表。
+    __table_args__ = (UniqueConstraint("novel_id", "seq", name="uq_evidence_chain_novel_seq"),)
