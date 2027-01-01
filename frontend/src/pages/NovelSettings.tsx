@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { useParams } from "react-router";
-import { CalendarDays, Check, GitBranch, Landmark, ListChecks, MoreHorizontal, PenLine, Plus, Share2, Trash2, TrendingUp, Users } from "lucide-react";
+import { CalendarDays, Check, Fingerprint, GitBranch, Landmark, ListChecks, MoreHorizontal, PenLine, Plus, Share2, Trash2, TrendingUp, Users } from "lucide-react";
 import { toast } from "sonner";
 import AppShell from "@/components/AppShell";
+import EvidencePanel from "@/components/EvidencePanel";
 import OverviewCards from "@/components/OverviewCards";
 import RelationGraph from "@/components/RelationGraph";
 import {
@@ -1455,6 +1456,10 @@ export default function NovelSettings() {
                 <TrendingUp className="mr-1.5 h-3.5 w-3.5" />
                 发布
               </TabsTrigger>
+              <TabsTrigger value="evidence">
+                <Fingerprint className="mr-1.5 h-3.5 w-3.5" />
+                存证链
+              </TabsTrigger>
             </TabsList>
             <TabsContent value="outline"><OutlineTab novelId={novelId} /></TabsContent>
             <TabsContent value="characters"><CharactersTab novelId={novelId} /></TabsContent>
@@ -1466,6 +1471,7 @@ export default function NovelSettings() {
             </TabsContent>
             <TabsContent value="schedule"><ScheduleTab novelId={novelId} /></TabsContent>
             <TabsContent value="publish"><PublishTab novelId={novelId} /></TabsContent>
+            <TabsContent value="evidence"><EvidencePanel novelId={novelId} /></TabsContent>
           </Tabs>
         </div>
       </ScrollArea>

@@ -589,3 +589,32 @@ class CharacterRelation(Base):
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
 
 
+class EvidenceChain(Base):
+    """创作存证链（批次六 c2，tier-1）：章节内容指纹按时间成链。
+
+    - hash = sha256( prev_hash ‖ chapter_id ‖ content_sha256 ‖ created_at )，
+      拼接格式写死在 evidence_service.py 常量（GENESIS_PREV_HASH / HASH_FIELD_SEP /
+      created_at_str 归一化）并由 tests/test_c2_evidence_chain.py 钉死；链的起点
+      prev_hash 用固定 genesis（64 个 0），每书一条链、seq 从 1 连续递增。
+    - chapter_id **故意不建外键**：链行必须在章节删除后仍存活——删章即销毁证据与
+      存证目的相悖（照 library_items.xj_owner_user_id 的"故意不建 FK"先例）。
+      novel_id 保留 FK CASCADE：书的证据随书生灭。
+    - 挂接点在 chapters.update_chapter 的**内容实际变化**路径；verify 由服务端重算
+      整条链逐环比对（prev_hash 衔接 + seq 连续 + hash 重算）。
+    - 诚实边界（tier-1）：只防"单行篡改/误改"，不防"整库替换"（攻击者整库重写
+      可造新链）；tier-2 外部可信时间戳在批次六 c4。
+    - 新表由 db.init_db 的 create_all 自动建（t8 RevisionItem / t9 PublishPlan /
+      t10 PublishSnapshot 同口径，无需 _ensure_column）。
+    """
+
+    __tablename__ = "evidence_chain"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    novel_id: Mapped[int] = mapped_column(ForeignKey("novels.id", ondelete="CASCADE"), index=True)
+    # 故意不建 FK（见类注释）：章节删除后链行仍留存，历史证据不可随章销毁
+    chapter_id: Mapped[int] = mapped_column(index=True)
+    seq: Mapped[int]  # 链内序号，从 1 连续递增（verify 会校验连续性）
+    content_sha256: Mapped[str] = mapped_column(String(64))  # 章节正文 HTML 的 sha256 hex
+    prev_hash: Mapped[str] = mapped_column(String(64))  # 上一环 hash；首环 = genesis（64 个 0）
+    hash: Mapped[str] = mapped_column(String(64), index=True)  # 本环指纹
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)  # 参与哈希（经 created_at_str 归一化）

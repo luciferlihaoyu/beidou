@@ -8,7 +8,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .config import settings
 from .db import engine, init_db
-from .routers import ai, ai_assist, ai_deconstruct, ai_extras, ai_factory, ai_import, auth, batch, chapters, export, hooks, integrations, library, novels, pomodoro, recycle, relations, search, sso, skills, snapshots, stats, volumes, settings as settings_router
+from .routers import ai, ai_assist, ai_deconstruct, ai_extras, ai_factory, ai_import, auth, batch, chapters, evidence, export, hooks, integrations, library, novels, pomodoro, recycle, relations, search, sso, skills, snapshots, stats, volumes, settings as settings_router
 
 
 async def _auto_backup_loop():
@@ -88,6 +88,7 @@ app.include_router(sso.router)
 app.include_router(novels.router)
 app.include_router(volumes.router)
 app.include_router(chapters.router)
+app.include_router(evidence.router)
 app.include_router(settings_router.router)
 app.include_router(ai.router)
 app.include_router(pomodoro.router)

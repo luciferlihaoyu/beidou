@@ -295,6 +295,20 @@ async def update_chapter(
             await create_snapshot(db, chapter, "auto")
         except Exception:  # noqa: BLE001  快照失败不影响章节保存
             pass
+    # 批次六 c2 创作存证链：**内容实际变化**（非 None 且与旧值不同）才追加一环。
+    # 同内容重复保存 / 仅标题·状态·标签变化不入链（自动保存不灌链）；存证失败
+    # 不影响章节保存主流程（与快照挂钩同款容错）。其余内容写入路径（拆章/批量
+    # AI 生成/夜间管线/搜索替换/废纸篓恢复等）本轮不挂钩——诚实边界见
+    # tests/test_c2_evidence_chain.py 头注。
+    if data.content is not None and data.content != old_content_snapshot:
+        from ..evidence_service import append_link
+
+        try:
+            await append_link(db, novel.id, chapter.id, data.content)
+        except Exception:  # noqa: BLE001  存证失败不影响编辑
+            logger.error(
+                "存证链追加失败 chapter=%s novel=%s", chapter.id, novel.id, exc_info=True
+            )
     pairs = await _ordered_with_numbers(novel, db)
     number = next(n for c, n in pairs if c.id == chapter.id)
     return _out(chapter, number)
