@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Eye, GitCompare, History, Loader2, RotateCcw } from "lucide-react";
 import { toast } from "sonner";
-import { api, type Snapshot } from "@/lib/api";
+import { api, type Snapshot, type SnapshotDiffResult, type SnapshotDiffSummary } from "@/lib/api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -19,7 +19,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 /** 详情端结构 = 列表端 + content + 后端派生的纯文本 content_text */
 type Detail = Snapshot & { content: string; content_text: string };
 type RestoreResult = { ok: boolean; pre_rollback_id: number; restored_snapshot: Detail };
-type DiffResult = { html: string };
+type DiffResult = SnapshotDiffResult;
 
 interface SnapshotPanelProps {
   open: boolean;
@@ -75,6 +75,10 @@ export default function SnapshotPanel({
   const [diffHtml, setDiffHtml] = useState("");
   const [diffMode, setDiffMode] = useState<"current" | "another">("current");
   const [diffWith, setDiffWith] = useState<number | null>(null);
+  /** 行级差异摘要（批次六 c1）：增/删/改行数与片段 */
+  const [diffSummary, setDiffSummary] = useState<SnapshotDiffSummary | null>(null);
+  /** 「与另一快照对比」模式选中的目标版本 id */
+  const [diffOther, setDiffOther] = useState<number | null>(null);
   const [restoreTarget, setRestoreTarget] = useState<Detail | null>(null);
   const [restoring, setRestoring] = useState(false);
 
@@ -99,6 +103,8 @@ export default function SnapshotPanel({
     setDetail(null);
     setDiffHtml("");
     setDiffWith(null);
+    setDiffSummary(null);
+    setDiffOther(null);
     void loadList();
   }, [open, chapterId, loadList]);
 
@@ -128,11 +134,33 @@ export default function SnapshotPanel({
           `/api/novels/${novelId}/chapters/${chapterId}/snapshots/${sid}/diff/current`
         );
         setDiffHtml(r.html);
+        setDiffSummary(r.summary);
+        setDiffOther(null);
       } catch (err) {
         toast.error(err instanceof Error ? err.message : "diff 加载失败");
       }
     },
     [novelId, chapterId]
+  );
+
+  /** 批次六 c1：与另一快照对比（后端 diff 端点 b 本就支持数字 id，此前前端无入口） */
+  const openDiffWithAnother = useCallback(
+    async (otherId: number) => {
+      if (diffWith === null || otherId === diffWith) return;
+      setDiffMode("another");
+      setDiffOther(otherId);
+      setTab("diff");
+      try {
+        const r = await api.get<DiffResult>(
+          `/api/novels/${novelId}/chapters/${chapterId}/snapshots/${diffWith}/${otherId}`
+        );
+        setDiffHtml(r.html);
+        setDiffSummary(r.summary);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "diff 加载失败");
+      }
+    },
+    [novelId, chapterId, diffWith]
   );
 
   const confirmRestore = useCallback(
@@ -316,10 +344,85 @@ export default function SnapshotPanel({
                   >
                     与当前对比
                   </Button>
-                  <span className="text-[10px] text-muted-foreground/70">
-                    （与另一快照对比：先选目标快照后端扩展）
-                  </span>
+                  <Button
+                    size="sm"
+                    variant={diffMode === "another" ? "secondary" : "ghost"}
+                    className="h-7"
+                    onClick={() => setDiffMode("another")}
+                  >
+                    与另一快照对比
+                  </Button>
+                  {diffMode === "another" && (
+                    <select
+                      className="h-7 max-w-[200px] appearance-none rounded-md border border-border bg-background px-2 text-xs"
+                      value={diffOther ?? ""}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (!Number.isNaN(v) && v > 0) void openDiffWithAnother(v);
+                      }}
+                    >
+                      <option value="" disabled>
+                        选择目标版本…
+                      </option>
+                      {list
+                        .filter((s) => s.id !== diffWith)
+                        .map((s) => (
+                          <option key={s.id} value={s.id}>
+                            #{s.id} {fmtDate(s.created_at)}
+                            {s.label ? ` · ${s.label}` : ""}
+                          </option>
+                        ))}
+                    </select>
+                  )}
                 </div>
+                {diffSummary && (
+                  <div className="border-b border-border px-4 py-2 text-xs">
+                    <div className="flex items-center gap-2 tnum">
+                      <span className="text-emerald-600">+{diffSummary.added} 增</span>
+                      <span className="text-red-600">-{diffSummary.removed} 删</span>
+                      <span className="text-amber-600">~{diffSummary.changed} 改</span>
+                      {diffSummary.added + diffSummary.removed + diffSummary.changed === 0 && (
+                        <span className="text-muted-foreground">两个版本内容一致</span>
+                      )}
+                    </div>
+                    {(diffSummary.added_lines.length > 0 ||
+                      diffSummary.removed_lines.length > 0 ||
+                      diffSummary.changed_pairs.length > 0) && (
+                      <div className="mt-1.5 space-y-1 break-words">
+                        {diffSummary.added_lines.length > 0 && (
+                          <div className="text-emerald-700">
+                            增：
+                            {diffSummary.added_lines.map((l, i) => (
+                              <span key={i} className="mr-1">
+                                「{l}」
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        {diffSummary.removed_lines.length > 0 && (
+                          <div className="text-red-700">
+                            删：
+                            {diffSummary.removed_lines.map((l, i) => (
+                              <span key={i} className="mr-1">
+                                「{l}」
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        {diffSummary.changed_pairs.length > 0 && (
+                          <div className="text-amber-700">
+                            改：
+                            {diffSummary.changed_pairs.map((p, i) => (
+                              <span key={i} className="mr-1">
+                                「{p.old}」→「{p.new}」
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
                 {diffHtml ? (
                   <ScrollArea className="min-h-0 flex-1">
                     <div

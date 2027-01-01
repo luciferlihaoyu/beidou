@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..db import get_db
 from ..deps import get_owned_chapter
 from ..models import Chapter, ChapterSnapshot
-from ..snapshot_service import create_snapshot, diff_html, restore_snapshot
+from ..snapshot_service import create_snapshot, diff_html, diff_summary, restore_snapshot
 from ..utils import strip_html
 
 router = APIRouter(
@@ -141,8 +141,9 @@ async def diff_snapshots(
 ):
     """对比快照 a 与 b 的纯文本；b="current" 时与当前章节正文对比。
 
-    返回 HtmlDiff 渲染的 table HTML 片段。"current" 关键字让前端无需为
-    "与当前对比" 临时建快照即可拿到 diff。
+    返回 HtmlDiff 渲染的 table HTML 片段 + 行级差异摘要（批次六 c1：增/删/改
+    行数与片段）。html 键向后兼容（既有前端依赖）；summary 供前端列表化展示。
+    "current" 关键字让前端无需为 "与当前对比" 临时建快照即可拿到 diff。
     """
     snap_a = await db.get(ChapterSnapshot, a)
     if snap_a is None or snap_a.chapter_id != chapter.id:
@@ -158,4 +159,4 @@ async def diff_snapshots(
     else:
         raise HTTPException(400, f"快照标识 {b} 不合法（应为数字 id 或 'current'）")
 
-    return {"html": diff_html(snap_a.content_text, text_b)}
+    return {"html": diff_html(snap_a.content_text, text_b), "summary": diff_summary(snap_a.content_text, text_b)}

@@ -5,13 +5,16 @@
 - auto 触发节流：同章节距最近 auto 快照 < `AUTO_SNAPSHOT_INTERVAL` 秒则跳过；
   思源默认 10 分钟，作者连续敲字也不至于把表撑爆
 - pre_rollback 必存：回滚流程不经过节流/去重，保证当前内容一定有迹可循
+- auto 封顶清理（批次六 c1）：每章 auto 快照最多 `MAX_AUTO_SNAPSHOTS` 条，
+  超限删最旧的 auto；manual / pre_rollback / ai_rewrite 永不自动清理
 """
 
 import difflib
 import hashlib
+import logging
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .models import Chapter, ChapterSnapshot, utcnow
@@ -19,6 +22,10 @@ from .utils import strip_html
 
 # auto 触发的默认节流间隔（秒）。调小会更频繁、调大会更稀疏
 AUTO_SNAPSHOT_INTERVAL = 600
+
+# 每章 auto 快照封顶条数（批次六 c1）。超限删最旧 auto；
+# manual / pre_rollback / ai_rewrite 不在清理范围（用户存稿点与保险档案）
+MAX_AUTO_SNAPSHOTS = 50
 
 
 def _as_utc(dt: datetime) -> datetime:
@@ -93,7 +100,44 @@ async def create_snapshot(
     db.add(snap)
     await db.commit()
     await db.refresh(snap)
+    # 批次六 c1：auto 插入后做封顶清理。只在新快照真正落库时触发——
+    # 节流命中（返回 None）与去重命中（返回已有）都不动存量。
+    # 清理失败只记日志，绝不影响本次快照创建（调用方 PUT 已把整段包在 try 里）。
+    if trigger == "auto":
+        try:
+            await prune_auto_snapshots(db, chapter.id)
+        except Exception:  # noqa: BLE001
+            logging.getLogger(__name__).warning(
+                "auto 快照封顶清理失败（chapter_id=%s）", chapter.id, exc_info=True
+            )
     return snap
+
+
+async def prune_auto_snapshots(
+    db: AsyncSession,
+    chapter_id: int,
+    cap: int = MAX_AUTO_SNAPSHOTS,
+) -> int:
+    """每章 auto 快照封顶：超出 cap 的**最旧** auto 快照删除。
+
+    清理范围**只有** trigger=="auto"——manual（用户存稿点）、
+    pre_rollback（回滚保险，保证"永远可以再回"）、ai_rewrite（改写前备份）
+    永不自动清理。排序键 (created_at desc, id desc)：created_at 相同时按 id
+    定序（id 单调递增=插入序），保证删除对象确定。
+    返回删除条数（无超限返回 0）。
+    """
+    rows = await db.execute(
+        select(ChapterSnapshot.id)
+        .where(ChapterSnapshot.chapter_id == chapter_id, ChapterSnapshot.trigger == "auto")
+        .order_by(ChapterSnapshot.created_at.desc(), ChapterSnapshot.id.desc())
+        .offset(cap)
+    )
+    stale_ids = [rid for (rid,) in rows.all()]
+    if not stale_ids:
+        return 0
+    await db.execute(delete(ChapterSnapshot).where(ChapterSnapshot.id.in_(stale_ids)))
+    await db.commit()
+    return len(stale_ids)
 
 
 async def try_snapshot_before_ai(
@@ -169,3 +213,69 @@ def diff_html(text_a: str, text_b: str) -> str:
     to_lines = (text_b or "").splitlines()
     differ = difflib.HtmlDiff(wrapcolumn=80)
     return differ.make_table(from_lines, to_lines, "较早", "较晚", context=True)
+
+
+def diff_summary(
+    text_a: str,
+    text_b: str,
+    *,
+    max_fragments: int = 20,
+    max_line_chars: int = 120,
+) -> dict:
+    """行级差异摘要（批次六 c1）：增/删/改的行数与片段。
+
+    计数口径（difflib.SequenceMatcher 按行 opcodes）：
+    - delete 块 → removed += 旧行数
+    - insert 块 → added += 新行数
+    - replace 块 → 先按 min(旧, 新) 记 changed（替换行对数），
+      多出的旧行记 removed、多出的新行记 added——三计数相加恰等于
+      两侧参与差异的行数，不重不漏
+    片段展示：added_lines / removed_lines / changed_pairs（{old, new}），
+    各最多 max_fragments 条、单行截断 max_line_chars 字（计数仍是真实行数，
+    截断只作用于展示，防止整段大正文把响应撑爆）。
+    """
+    a_lines = (text_a or "").splitlines()
+    b_lines = (text_b or "").splitlines()
+    sm = difflib.SequenceMatcher(a=a_lines, b=b_lines, autojunk=False)
+
+    added = removed = changed = 0
+    added_lines: list[str] = []
+    removed_lines: list[str] = []
+    changed_pairs: list[dict[str, str]] = []
+
+    for tag, a1, a2, b1, b2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        if tag == "delete":
+            removed += a2 - a1
+            removed_lines.extend(a_lines[a1:a2])
+        elif tag == "insert":
+            added += b2 - b1
+            added_lines.extend(b_lines[b1:b2])
+        else:  # replace
+            n_old, n_new = a2 - a1, b2 - b1
+            pairs = min(n_old, n_new)
+            changed += pairs
+            if n_old > pairs:
+                removed += n_old - pairs
+                removed_lines.extend(a_lines[a1 + pairs : a2])
+            if n_new > pairs:
+                added += n_new - pairs
+                added_lines.extend(b_lines[b1 + pairs : b2])
+            for k in range(pairs):
+                changed_pairs.append({"old": a_lines[a1 + k], "new": b_lines[b1 + k]})
+
+    def _clip(lines: list[str]) -> list[str]:
+        return [ln[:max_line_chars] for ln in lines[:max_fragments]]
+
+    return {
+        "added": added,
+        "removed": removed,
+        "changed": changed,
+        "added_lines": _clip(added_lines),
+        "removed_lines": _clip(removed_lines),
+        "changed_pairs": [
+            {"old": p["old"][:max_line_chars], "new": p["new"][:max_line_chars]}
+            for p in changed_pairs[:max_fragments]
+        ],
+    }

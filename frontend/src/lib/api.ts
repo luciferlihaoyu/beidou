@@ -625,9 +625,21 @@ export interface SnapshotRestoreResult {
   restored_snapshot: SnapshotDetail;
 }
 
-/** diff 端点：a 为快照 id，b 传 `current` 表示当前章节正文 */
+/** 行级差异摘要（批次六 c1）：增/删/改行数与片段。
+ * 片段各最多 20 条、单行截 120 字；计数是真实行数，不截断。 */
+export interface SnapshotDiffSummary {
+  added: number;
+  removed: number;
+  changed: number;
+  added_lines: string[];
+  removed_lines: string[];
+  changed_pairs: { old: string; new: string }[];
+}
+
+/** diff 端点：a 为快照 id，b 传 `current` 表示当前章节正文，也可传另一快照 id */
 export interface SnapshotDiffResult {
   html: string;
+  summary: SnapshotDiffSummary;
 }
 
 // ---------- 章节 API 助手 ----------
