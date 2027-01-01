@@ -54,6 +54,7 @@
 """
 
 import re
+from bisect import bisect_right
 
 # ---------- 常量（与前端 punctRules.ts 对齐） ----------
 
@@ -233,9 +234,13 @@ def _normalize_pass(s: str, prev_ctx: str, flags: dict) -> str:
     # 半角 → 全角：仅中文语境（前一个非空字符为 CJK/全角标点）；
     # URL 区间整段保护；转换时顺手收掉标点前空格（前端同款行为）
     url_spans = [m.span() for m in _URL_RE.finditer(s)]
+    url_starts = [a for a, _ in url_spans]
 
     def _in_url(i: int) -> bool:
-        return any(a <= i < b for a, b in url_spans)
+        # 二分定位 O(log n)：原先 any() 线性扫，2MB 章节 × 数千 URL 时实测 17.9s
+        # （120KB 病态输入），会把事件循环堵住。span 由 finditer 产出且互不重叠。
+        k = bisect_right(url_starts, i) - 1
+        return k >= 0 and i < url_spans[k][1]
 
     out: list[str] = []
     prev = prev_ctx  # 前一个非空白已产出字符（段内延续 + 跨标签延续）
@@ -562,12 +567,17 @@ def _normalize_html_text(core: str, counts: dict, pairs: list) -> str:
 
         prev_ctx = ""
         trimmed = False
+        text_indices = [i for i in unit if tokens[i].kind == "text"]
+        first_text = text_indices[0] if text_indices else None
+        last_text = text_indices[-1] if text_indices else None
         for idx in unit:
             tok = tokens[idx]
             if tok.kind != "text":
                 continue
-            is_first = idx == unit[0]
-            is_last = idx == unit[-1]
+            # 首/尾按「单元内首个/末个文本节点」判（原先按 unit[0]/unit[-1]，单元以行内
+            # 标签起止时两端空白裁不到，与头注口径不符）
+            is_first = idx == first_text
+            is_last = idx == last_text
             if tok.text.strip(_STRIP_CHARS) == "" and not (is_first or is_last):
                 continue  # 单元中间的纯空白文本节点：逐字保留（词间空格）
             new_text, flags = _normalize_paragraph(

@@ -700,3 +700,19 @@ async def test_empty_chapter_is_safe_noop():
     finally:
         _clear_overrides()
     await engine.dispose()
+
+
+def test_trim_applies_to_first_and_last_text_node_inside_inline_tags():
+    """单元以行内标签起止时，两端空白仍要裁（按「首个/末个文本节点」判，不是 unit[0]/unit[-1]）。
+
+    复验 rv-c3-recheck 发现：返工版按 unit[0]/unit[-1] 判首尾，`<p><strong> 你好,世界 </strong></p>`
+    的空格裁不到（paragraph_trim 恒 0），与模块头注口径不符。
+    """
+    src = "<p><strong> 你好,世界 </strong></p>"
+    out = format_text(src)
+    assert out["formatted"] == "<p><strong>你好，世界</strong></p>", out["formatted"]
+    counts = {c["rule"]: c["count"] for c in out["changes"]}
+    assert counts["paragraph_trim"] == 1
+    again = format_text(out["formatted"])
+    assert again["formatted"] == out["formatted"], "幂等"
+    assert all(c["count"] == 0 for c in again["changes"]), "第二遍 total 必须为 0"
