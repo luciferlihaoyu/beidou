@@ -84,7 +84,8 @@
 - `Ctrl+S` 手动保存
 - `Ctrl+Shift+S` 立即快照
 - `Ctrl+Enter` AI 续写
-- `Ctrl+Shift+F` 全文搜索
+- `Ctrl+Shift+F` 专注模式（批次六 c6 起；再次按下或 `Esc` 退出）
+- `Ctrl+Alt+F` 全文搜索（原 `Ctrl+Shift+F`，被专注模式接管后挪此）
 - `F11` 沉浸模式（全屏 + 隐藏所有 chrome）
 - `Esc` 退出沉浸
 - **`?`** 弹快捷键速查

@@ -44,7 +44,14 @@ export default function HooksPanel({ open, onOpenChange, onInsert }: HooksPanelP
 
   useEffect(() => {
     if (!open) return;
-    void load(category, keyword);
+    // 关键词输入防抖 250ms（每击键都打一次接口既浪费又会让列表闪烁）；
+    // 分类切换与面板打开立即生效。
+    if (keyword === "") {
+      void load(category, keyword);
+      return;
+    }
+    const timer = window.setTimeout(() => void load(category, keyword), 250);
+    return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, category, keyword, load]);
 

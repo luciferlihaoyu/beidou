@@ -99,7 +99,8 @@ async def list_snapshots(
     query = select(ChapterSnapshot).where(ChapterSnapshot.chapter_id == chapter.id)
     if trigger is not None:
         query = query.where(ChapterSnapshot.trigger == trigger)
-    query = query.order_by(ChapterSnapshot.created_at.desc())
+    # created_at 相同时按 id 定序（id 单调递增=插入序），列表顺序才确定
+    query = query.order_by(ChapterSnapshot.created_at.desc(), ChapterSnapshot.id.desc())
     rows = (await db.execute(query)).scalars().all()
     return [_meta(r) for r in rows]
 

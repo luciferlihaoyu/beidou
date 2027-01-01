@@ -2601,7 +2601,8 @@ export default function Editor() {
                   >
                     <AlignJustify className="h-3.5 w-3.5" />
                   </Button>
-                  {/* 排版与标点：一键排版（自动快照）+ 输入时自动转标点 */}
+                  {/* 排版与标点：标点快修（前端即时替换，自动快照）+ 输入时自动转标点。
+                      与工具条的「一键排版」（服务端规则集，先预览后应用）区分命名，避免两处同名混淆。 */}
                   <DropdownMenu>
                     <DropdownMenuTrigger asChild>
                       <Button
@@ -2621,7 +2622,7 @@ export default function Editor() {
                     <DropdownMenuContent align="end" className="w-48">
                       <DropdownMenuItem onClick={() => void runReformat()}>
                         <PenLine className="size-3.5" />
-                        一键排版（先自动快照）
+                        标点快修（即时替换）
                       </DropdownMenuItem>
                       <DropdownMenuItem disabled={reformatting} onClick={() => void runStripIndentSpaces()}>
                         清理段首空格（配合首行缩进）

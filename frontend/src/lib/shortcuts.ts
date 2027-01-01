@@ -28,8 +28,10 @@ export function serializeKey(e: KeyboardEvent): KeyCombo {
     main = "";
   }
   if (main) {
-    // 大小写归一：单字符小写；功能键保持原样（Enter/F11/ArrowUp/Escape/?/）
-    if (main.length === 1) main = main.toLowerCase();
+    // 大小写归一：一律小写（F11→f11、Escape→escape、Enter→enter）。
+    // 旧实现只把单字符小写、功能键保持原样，而 matchesKey 是拿 want（注册键，全小写）
+    // 与 got 的末段逐字比较 → 注册成 f11/escape 的快捷键永远匹配不上（死绑定）。
+    main = main.toLowerCase();
     parts.push(main);
   }
   return parts.join("+");

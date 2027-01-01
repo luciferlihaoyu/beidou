@@ -50,9 +50,10 @@ async def list_hooks(
     if keyword:
         query = query.where(
             or_(
-                HookEntry.title.contains(keyword),
-                HookEntry.technique.contains(keyword),
-                HookEntry.example.contains(keyword),
+                # autoescape=True：% 与 _ 按字面匹配（否则用户搜 "50%" 会把 % 当通配符）
+                HookEntry.title.contains(keyword, autoescape=True),
+                HookEntry.technique.contains(keyword, autoescape=True),
+                HookEntry.example.contains(keyword, autoescape=True),
             )
         )
     query = query.order_by(HookEntry.category, HookEntry.id)

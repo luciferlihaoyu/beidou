@@ -97,9 +97,9 @@ export default function EvidencePanel({ novelId }: { novelId: number }) {
       const r = await api.get<EvidenceVerify>(`/api/novels/${novelId}/evidence-chain/verify`);
       setResult(r);
       if (r.ok) {
-        toast.success(`验链通过：${r.total} 环全部完好`);
+        toast.success(`验链通过：${r.total} 环，链内各环自洽`);
       } else {
-        toast.error(`链在 seq ${r.broken_at} 处被篡改或断裂`);
+        toast.error(`链在 seq ${r.broken_at} 处发现断链或改环`);
       }
     } catch (e) {
       toast.error((e as Error).message);

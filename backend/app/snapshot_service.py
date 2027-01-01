@@ -107,6 +107,12 @@ async def create_snapshot(
         try:
             await prune_auto_snapshots(db, chapter.id)
         except Exception:  # noqa: BLE001
+            # 清理失败时 session 可能已处于失败事务态：先 rollback，避免把后续
+            # 请求内查询一起拖挂（快照本体已在上方 commit，不受影响）。
+            try:
+                await db.rollback()
+            except Exception:  # noqa: BLE001
+                pass
             logging.getLogger(__name__).warning(
                 "auto 快照封顶清理失败（chapter_id=%s）", chapter.id, exc_info=True
             )
