@@ -388,3 +388,31 @@ async def test_api_q_matches_seed_data_exact():
     for kw, field, title in [("故人", "title", "故人归来"), ("生死关头", "technique", "危机开场"), ("豆浆", "example", "反常场景")]:
         hits = [d for d in data if kw in d[field]]
         assert [d["title"] for d in hits] == [title], f"关键词 {kw!r} 应只命中 {field} 的 {title}，实际 {[d['title'] for d in hits]}"
+
+
+@pytest.mark.asyncio
+async def test_seed_hooks_mixed_batch_fails_fast_without_pending_objects():
+    """混合批次（合法条目在前、坏条目在后）：校验须先全部过完再 add。
+
+    单遍"边校验边 add"会在坏条目抛出前留下已 pending 的 HookEntry——调用方若
+    接着 commit，半截数据就进库了（fail-fast 变半截入库）。这里抛错后继续 commit
+    一次，断言库里仍是 0 条。
+    """
+    engine, SL = await _make_world()
+    try:
+        async with SL() as s:
+            good = dict(
+                category="opening",
+                title="合法的开场钩",
+                technique="t",
+                example="e",
+                adaptation_tips="a",
+            )
+            bad = dict(category="bogus", title="坏分类条目", technique="t", example="e", adaptation_tips="a")
+            with pytest.raises(ValueError):
+                await seed_hooks(s, extra=[good, bad])
+            await s.commit()  # 若校验前已 add，这里就会把 good 写进库
+            total = (await s.execute(select(func.count()).select_from(HookEntry))).scalar_one()
+            assert total == 0, "混合批次 fail-fast 后不得留下 pending 对象（commit 也不能带进库）"
+    finally:
+        await engine.dispose()

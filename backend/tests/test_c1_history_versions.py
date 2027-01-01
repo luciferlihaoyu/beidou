@@ -28,6 +28,7 @@ from app.snapshot_service import (
     MAX_AUTO_SNAPSHOTS,
     create_snapshot,
     diff_summary,
+    try_snapshot_before_ai,
 )
 from app.utils import strip_html
 
@@ -109,6 +110,32 @@ async def test_cap_prune_never_touches_manual_or_pre_rollback(db_chapter):
     pre_left = [rid for rid, trg in all_rows if trg == "pre_rollback"]
     assert sorted(manual_left) == sorted(manual_ids), "5 条 manual 一条不能少"
     assert pre_left == [pre_id], "pre_rollback 保险不能被清理"
+
+
+@pytest.mark.asyncio
+async def test_ai_rewrite_snapshot_created_and_never_pruned(db_chapter):
+    """AI 改写前备份：try_snapshot_before_ai 落 trigger=ai_rewrite，封顶清理永不动它。
+
+    这是"改写前保险"的唯一入口（ai_factory.py / batch.py 各一处调用），此前没有用例
+    钉住它的 trigger 与不被清理，改坏 trigger 名或把它算进 prune 都不会有测试报警。
+    """
+    db, ch = db_chapter
+    ch.content = "<p>改写前正文</p>"
+    await db.commit()
+    snap = await try_snapshot_before_ai(db, ch, "AI重写前自动备份")
+    assert snap is not None and snap.trigger == "ai_rewrite"
+    assert snap.label == "AI重写前自动备份"
+    ai_id = snap.id
+
+    for i in range(55):
+        ch.content = f"<p>第{i}版</p>"
+        await db.commit()
+        await create_snapshot(db, ch, "auto", interval_seconds=0)
+
+    rows = (await db.execute(select(ChapterSnapshot.id, ChapterSnapshot.trigger))).all()
+    assert ai_id in [rid for rid, trg in rows if trg == "ai_rewrite"], (
+        "ai_rewrite 是改写前保险，封顶清理只删 auto，绝不能把它清掉"
+    )
 
 
 @pytest.mark.asyncio

@@ -90,11 +90,15 @@ async def seed_hooks(session: AsyncSession, extra: list[dict] | None = None) -> 
     if total:
         return 0
     items = list(extra) if extra else load_hooks_seed()
+    # 两遍走：先把全部条目校验完再 add——单遍"边校验边 add"在混合批次里
+    # （前几条合法、后面一条坏）会留下已 pending 的对象，调用方若接着 commit
+    # 就把半截数据带进库（fail-fast 变成"半截入库"）。
     for item in items:
         if item["category"] not in CATEGORY_LABELS:
             raise ValueError(f"category={item['category']!r} 不在 {sorted(CATEGORY_LABELS)} 中")
         if not str(item.get("title", "")).strip():
             raise ValueError("钩子种子条目 title 为空")
+    for item in items:
         session.add(
             HookEntry(
                 category=item["category"],
